@@ -448,6 +448,11 @@ func (cv *CertificateVerifier) buildCertificatePools() (*x509.CertPool, *x509.Ce
 }
 
 // validateSigningUsage checks if the certificate can be used for code signing.
+//
+// The digitalSignature KeyUsage bit or a codeSigning ExtendedKeyUsage entry
+// is the signing-purpose signal, and an ExtendedKeyUsage extension, when
+// present, restricts the certificate to the listed purposes
+// (RFC 5280 4.2.1.12).
 func validateSigningUsage(cert *x509.Certificate) error {
 	canSign := cert.KeyUsage&x509.KeyUsageDigitalSignature != 0
 
@@ -457,6 +462,25 @@ func validateSigningUsage(cert *x509.Certificate) error {
 				canSign = true
 				break
 			}
+		}
+	}
+
+	// An extended key usage, when present, restricts the certificate to the
+	// listed purposes (RFC 5280 4.2.1.12). A certificate not marked for code
+	// signing must be rejected even when the digitalSignature key usage bit
+	// is set, otherwise a TLS (serverAuth) certificate chaining to a trusted
+	// root would be accepted for model signing.
+	ekuPresent := len(cert.ExtKeyUsage) > 0 || len(cert.UnknownExtKeyUsage) > 0
+	if ekuPresent {
+		permitsCodeSigning := false
+		for _, usage := range cert.ExtKeyUsage {
+			if usage == x509.ExtKeyUsageCodeSigning || usage == x509.ExtKeyUsageAny {
+				permitsCodeSigning = true
+				break
+			}
+		}
+		if !permitsCodeSigning {
+			return fmt.Errorf("signing certificate cannot be used for signing (extended key usage is present but does not permit code signing)")
 		}
 	}
 
