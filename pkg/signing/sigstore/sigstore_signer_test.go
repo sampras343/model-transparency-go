@@ -15,9 +15,12 @@
 package sigstore
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
+
+	sigstoresign "github.com/sigstore/sigstore-go/pkg/sign"
 )
 
 func TestNewSigstoreSigner_MissingModelPath(t *testing.T) {
@@ -29,6 +32,53 @@ func TestNewSigstoreSigner_MissingModelPath(t *testing.T) {
 	_, err := NewSigstoreSigner(opts)
 	if err == nil {
 		t.Error("Expected error for nonexistent model path, got nil")
+	}
+}
+
+// TestSigstoreSigner_BundleOptionsAppliesTSA verifies that a configured TSA
+// URL is wired into the sigstore-go bundle options as an RFC 3161 timestamp
+// authority, matching the key, certificate, and PKCS#11 signers. The full
+// keyless flow (Fulcio + Rekor + TSA round-trip) requires live infrastructure
+// and is covered by integration tests instead.
+func TestSigstoreSigner_BundleOptionsAppliesTSA(t *testing.T) {
+	tests := []struct {
+		name            string
+		tsaURL          string
+		wantAuthorities int
+	}{
+		{"with TSA URL", "https://tsa.example.com", 1},
+		{"without TSA URL", "", 0},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			// Given a signer configured with (or without) a TSA URL
+			tmpDir := t.TempDir()
+			modelDir := filepath.Join(tmpDir, "model")
+			if err := os.MkdirAll(modelDir, 0755); err != nil {
+				t.Fatalf("Failed to create model directory: %v", err)
+			}
+
+			signer, err := NewSigstoreSigner(SigstoreSignerOptions{
+				ModelPath:     modelDir,
+				SignaturePath: filepath.Join(tmpDir, "sig.json"),
+				TSAUrl:        tc.tsaURL,
+			})
+			if err != nil {
+				t.Fatalf("NewSigstoreSigner failed: %v", err)
+			}
+
+			fulcio := sigstoresign.NewFulcio(&sigstoresign.FulcioOptions{BaseURL: "https://fulcio.example.com"})
+			rekor := sigstoresign.NewRekor(&sigstoresign.RekorOptions{BaseURL: "https://rekor.example.com"})
+
+			// When assembling the bundle options
+			opts := signer.bundleOptions(context.Background(), "test-token", fulcio, rekor)
+
+			// Then the timestamp authority is wired exactly when a TSA URL is set
+			if len(opts.TimestampAuthorities) != tc.wantAuthorities {
+				t.Errorf("TimestampAuthorities count = %d, want %d", len(opts.TimestampAuthorities), tc.wantAuthorities)
+			}
+		})
 	}
 }
 
