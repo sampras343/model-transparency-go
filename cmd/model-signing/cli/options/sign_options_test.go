@@ -210,7 +210,7 @@ func TestSigstoreSignOptions_ToStandardOptions(t *testing.T) {
 	opts.UseStaging = true
 	opts.TrustConfigPath = "/path/to/trust.json"
 	opts.SignaturePath = "model.sig"
-	opts.TSAFlags.TSAUrl = "https://tsa.example.com"
+	opts.TSAUrl = "https://tsa.example.com"
 
 	std := opts.ToStandardOptions("/path/to/model")
 
