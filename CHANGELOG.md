@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Fail-fast key mismatch pre-check on key-based verification: a wrong public
+  key now fails with an explicit key-mismatch error naming the bundle's and
+  the provided key's hints, instead of a generic signature failure. Legacy
+  bundles without a key hint log a warning and verify normally.
+
 ## [v0.0.2] - 2026-03-03
 
 ### Added
