@@ -192,16 +192,11 @@ func TestSigstoreSignOptions_AddFlags(t *testing.T) {
 
 	expected := []string{"oauth-force-oob", "use-ambient-credentials", "identity-token",
 		"client-id", "client-secret", "signature", "use-staging", "trust-config",
-		"ignore-paths", "ignore-git-paths", "allow-symlinks"}
+		"tsa-url", "ignore-paths", "ignore-git-paths", "allow-symlinks"}
 	for _, name := range expected {
 		if cmd.Flags().Lookup(name) == nil {
 			t.Errorf("SigstoreSignOptions: expected flag %q to be registered", name)
 		}
-	}
-
-	// Sigstore signing should NOT have tsa-url
-	if cmd.Flags().Lookup("tsa-url") != nil {
-		t.Error("SigstoreSignOptions should not have tsa-url flag")
 	}
 }
 
@@ -215,6 +210,7 @@ func TestSigstoreSignOptions_ToStandardOptions(t *testing.T) {
 	opts.UseStaging = true
 	opts.TrustConfigPath = "/path/to/trust.json"
 	opts.SignaturePath = "model.sig"
+	opts.TSAFlags.TSAUrl = "https://tsa.example.com"
 
 	std := opts.ToStandardOptions("/path/to/model")
 
@@ -235,5 +231,8 @@ func TestSigstoreSignOptions_ToStandardOptions(t *testing.T) {
 	}
 	if std.TrustConfigPath != "/path/to/trust.json" {
 		t.Errorf("TrustConfigPath: got %q", std.TrustConfigPath)
+	}
+	if std.TSAUrl != "https://tsa.example.com" {
+		t.Errorf("TSAUrl: got %q, want %q", std.TSAUrl, "https://tsa.example.com")
 	}
 }

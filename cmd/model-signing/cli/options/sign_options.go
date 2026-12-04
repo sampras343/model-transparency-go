@@ -28,6 +28,7 @@ type SigstoreSignOptions struct {
 	ModelPathFlags
 	SignatureOutputFlags
 	SigstoreFlags
+	TSAFlags
 	// OAuthForceOob forces an out-of-band OAuth flow without opening a browser.
 	OAuthForceOob bool
 	// UseAmbientCredentials enables using credentials from the ambient environment.
@@ -42,7 +43,7 @@ type SigstoreSignOptions struct {
 
 // AddFlags adds Sigstore signing flags to the cobra command.
 func (o *SigstoreSignOptions) AddFlags(cmd *cobra.Command) {
-	AddAllFlags(cmd, &o.ModelPathFlags, &o.SignatureOutputFlags, &o.SigstoreFlags)
+	AddAllFlags(cmd, &o.ModelPathFlags, &o.SignatureOutputFlags, &o.SigstoreFlags, &o.TSAFlags)
 
 	cmd.Flags().BoolVar(&o.OAuthForceOob, "oauth-force-oob", false, "Force an out-of-band OAuth flow and do not automatically start the default web browser.")
 	cmd.Flags().BoolVar(&o.UseAmbientCredentials, "use-ambient-credentials", false, "Use credentials from ambient environment.")
@@ -72,6 +73,7 @@ func (o *SigstoreSignOptions) ToStandardOptions(modelPath string) sigstore.Sigst
 		ClientID:              o.ClientID,
 		ClientSecret:          o.ClientSecret,
 		TrustConfigPath:       o.SigstoreFlags.TrustConfigPath,
+		TSAUrl:                o.TSAFlags.TSAUrl,
 	}
 }
 

@@ -51,6 +51,7 @@ type SigstoreSignerOptions struct {
 	ClientID              string         // ClientID is the OAuth client ID.
 	ClientSecret          string         // ClientSecret is the OAuth client secret.
 	TrustConfigPath       string         // TrustConfigPath is an optional path to custom trust root configuration.
+	TSAUrl                string         // TSAUrl is the optional URL of an RFC 3161 Timestamp Authority.
 }
 
 // SigstoreSigner implements ModelSigner using Sigstore/Fulcio signing.
@@ -135,6 +136,7 @@ func (s *SigstoreSigner) Sign(ctx context.Context) (signing.Result, error) {
 	s.logger.Debug("  --client-id:               %v", s.opts.ClientID)
 	s.logger.Debug("  --client-secret:           %v", utils.MaskToken(s.opts.ClientSecret))
 	s.logger.Debug("  --trust-config:            %v", s.opts.TrustConfigPath)
+	s.logger.Debug("  --tsa-url:                 %v", s.opts.TSAUrl)
 
 	// Steps 1-2: Canonicalize the model and marshal payload
 	_, payload, err := signing.PreparePayload(s.opts.ModelPath, s.opts.SignaturePath, modelartifact.Options{
@@ -204,15 +206,7 @@ func (s *SigstoreSigner) Sign(ctx context.Context) (signing.Result, error) {
 	})
 
 	// Create bundle with all signing components
-	bundle, err := sigstoresign.Bundle(content, keypair, sigstoresign.BundleOptions{
-		CertificateProvider: fulcio,
-		CertificateProviderOptions: &sigstoresign.CertificateProviderOptions{
-			IDToken: idToken,
-		},
-		TransparencyLogs: []sigstoresign.Transparency{rekor},
-		Context:          ctx,
-		TrustedRoot:      s.trustRoot,
-	})
+	bundle, err := sigstoresign.Bundle(content, keypair, s.bundleOptions(ctx, idToken, fulcio, rekor))
 	if err != nil {
 		return signing.Result{
 			Verified: false,
@@ -236,4 +230,21 @@ func (s *SigstoreSigner) Sign(ctx context.Context) (signing.Result, error) {
 		Verified: true,
 		Message:  fmt.Sprintf("Successfully signed model and saved signature to %s", s.opts.SignaturePath),
 	}, nil
+}
+
+// bundleOptions assembles the sigstore-go bundle options for signing,
+// applying the optional RFC 3161 timestamp authority when TSAUrl is set
+// (mirroring the key, certificate, and PKCS#11 signers).
+func (s *SigstoreSigner) bundleOptions(ctx context.Context, idToken string, fulcio *sigstoresign.Fulcio, rekor *sigstoresign.Rekor) sigstoresign.BundleOptions {
+	opts := sigstoresign.BundleOptions{
+		CertificateProvider: fulcio,
+		CertificateProviderOptions: &sigstoresign.CertificateProviderOptions{
+			IDToken: idToken,
+		},
+		TransparencyLogs: []sigstoresign.Transparency{rekor},
+		Context:          ctx,
+		TrustedRoot:      s.trustRoot,
+	}
+	signing.ApplyTSA(&opts, s.opts.TSAUrl, s.logger)
+	return opts
 }

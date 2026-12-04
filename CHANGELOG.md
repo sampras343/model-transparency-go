@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `--tsa-url` flag on keyless `sign sigstore`, adding RFC 3161 timestamp
+  support to the Sigstore signer to match the key, certificate, and PKCS#11
+  signers.
 - Fail-fast key mismatch pre-check on key-based verification: a wrong public
   key now fails with an explicit key-mismatch error naming the bundle's and
   the provided key's hints, instead of a generic signature failure. Legacy
