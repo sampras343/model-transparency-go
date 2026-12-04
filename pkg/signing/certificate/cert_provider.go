@@ -19,6 +19,7 @@ import (
 	"crypto/x509"
 	"fmt"
 	"os"
+	"time"
 
 	"github.com/sigstore/sigstore-go/pkg/sign"
 	"github.com/sigstore/sigstore/pkg/cryptoutils"
@@ -33,11 +34,25 @@ type ModelCertificateProvider struct {
 }
 
 // NewModelCertificateProvider loads a signing certificate from a PEM file
-// and validates that it matches the provided keypair's public key.
+// and validates that it matches the provided keypair's public key and is
+// inside its validity window at sign time.
 func NewModelCertificateProvider(certPath string, keypair sign.Keypair) (*ModelCertificateProvider, error) {
 	cert, err := loadCertificateFromFile(certPath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load signing certificate: %w", err)
+	}
+
+	// Reject certificates that are expired or not yet valid at sign time,
+	// failing fast before any signing work (mirrors the Python signer's
+	// check). Compared in UTC to match Python's not_valid_*_utc semantics.
+	now := time.Now().UTC()
+	if now.Before(cert.NotBefore) {
+		return nil, fmt.Errorf("signing certificate is not yet valid: validity window %s to %s",
+			cert.NotBefore.UTC(), cert.NotAfter.UTC())
+	}
+	if now.After(cert.NotAfter) {
+		return nil, fmt.Errorf("signing certificate is expired: validity window %s to %s",
+			cert.NotBefore.UTC(), cert.NotAfter.UTC())
 	}
 
 	// Validate that the certificate's public key matches the keypair
