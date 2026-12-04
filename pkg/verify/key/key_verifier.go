@@ -24,8 +24,10 @@ import (
 	"github.com/sigstore/model-signing/pkg/config"
 	"github.com/sigstore/model-signing/pkg/logging"
 	"github.com/sigstore/model-signing/pkg/modelartifact"
+	"github.com/sigstore/model-signing/pkg/signing"
 	"github.com/sigstore/model-signing/pkg/utils"
 	"github.com/sigstore/model-signing/pkg/verify"
+	"github.com/sigstore/sigstore-go/pkg/bundle"
 	sigstoreverify "github.com/sigstore/sigstore-go/pkg/verify"
 )
 
@@ -123,6 +125,15 @@ func (kv *KeyVerifier) Verify(_ context.Context) (verify.Result, error) {
 		}, err
 	}
 
+	// Fail fast on key mismatch before cryptographic verification, so a wrong
+	// key produces an explicit error instead of a generic signature failure.
+	if err := kv.checkKeyHint(bndl, publicKey); err != nil {
+		return verify.Result{
+			Verified: false,
+			Message:  fmt.Sprintf("Key mismatch: %v", err),
+		}, err
+	}
+
 	// Step 3: Verify cryptographic signature with sigstore-go
 	kv.logger.Debugln("\nStep 3: Verifying signature...")
 	verifier, err := sigstoreverify.NewVerifier(trustedMaterial,
@@ -166,6 +177,48 @@ func (kv *KeyVerifier) Verify(_ context.Context) (verify.Result, error) {
 		Verified: true,
 		Message:  "Verification succeeded",
 	}, nil
+}
+
+// checkKeyHint compares the public-key identifier hint stored in the bundle's
+// verification material against the sha256 fingerprint of the provided public
+// key's PEM-encoded SubjectPublicKeyInfo (same convention as the Python signer
+// and pkg/signing.ComputeKeyHint).
+//
+// This is a defense-in-depth pre-check only; it never relaxes the underlying
+// sigstore-go signature verification. Semantics:
+//   - hint mismatch: fail with an explicit key-mismatch error
+//   - missing hint (legacy bundle): log a warning and proceed
+//   - certificate-based verification material: nothing to pre-check
+func (kv *KeyVerifier) checkKeyHint(bndl *bundle.Bundle, publicKey crypto.PublicKey) error {
+	content, err := bndl.VerificationContent()
+	if err != nil {
+		// Malformed verification material is rejected by sigstore-go below.
+		return nil
+	}
+
+	pk := content.PublicKey()
+	if pk == nil {
+		// Certificate-based material has no key hint.
+		return nil
+	}
+
+	hint := pk.Hint()
+	if hint == "" {
+		kv.logger.Warnln("bundle has no public key hint; skipping key mismatch pre-check (legacy bundle)")
+		return nil
+	}
+
+	expected, err := signing.ComputeKeyHint(publicKey)
+	if err != nil {
+		return fmt.Errorf("failed to compute public key hint: %w", err)
+	}
+
+	if string(expected) != hint {
+		return fmt.Errorf("bundle was signed with a different key (bundle hint %s, provided key hint %s)", hint, expected)
+	}
+
+	kv.logger.Debugln("  public key hint matches")
+	return nil
 }
 
 // loadPublicKey loads a public key from a PEM file using the config package.

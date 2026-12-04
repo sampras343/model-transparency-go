@@ -50,6 +50,31 @@ if [ "${res}" != "${exp}" ]; then
 	exit 1
 fi
 
+# Verifying with a wrong public key must fail fast with an explicit key
+# mismatch error (bundle's key hint vs provided key fingerprint), not a
+# generic signature failure.
+echo
+echo "Testing 'verify key' with a wrong public key fails with key mismatch"
+wrongkeydir=$(mktemp -d) || exit 1
+wrongpriv="${wrongkeydir}/wrong-key.pem"
+wrongpub="${wrongkeydir}/wrong-key-pub.pem"
+openssl ecparam -name prime256v1 -genkey -noout -out "${wrongpriv}" 2>/dev/null
+openssl ec -in "${wrongpriv}" -pubout -out "${wrongpub}" 2>/dev/null
+if output=$(${DIR}/model-signing \
+	verify key \
+	--signature "${sigfile}" \
+	--public-key "${wrongpub}" \
+	--ignore-paths "$(basename "${ignorefile}")" \
+	"${TMPDIR}" 2>&1); then
+	echo "Error: 'verify key' with wrong public key should fail"
+	exit 1
+fi
+if ! grep -q "Key mismatch" <<<"${output}"; then
+	echo "Error: expected key mismatch error, got: ${output}"
+	exit 1
+fi
+rm -rf "${wrongkeydir}"
+
 echo
 echo "Testing 'sign/verify' certificate"
 
