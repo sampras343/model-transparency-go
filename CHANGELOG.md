@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Verify-time certificate validity check: certificate verification now
+  evaluates the chain at the current time (or the bundle's TSA timestamp)
+  instead of pinning to the signing certificate's notBefore, so expired and
+  not-yet-valid signing certificates are rejected per spec §8.2.
 - Sign-time certificate validity-window check: signing with an expired or
   not-yet-valid certificate now fails fast with an error naming the violated
   bound, for both file-based and PKCS#11 certificate signing.
