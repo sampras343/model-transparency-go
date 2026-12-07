@@ -22,12 +22,20 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
+	"encoding/pem"
 	"math/big"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/sigstore/model-signing/pkg/logging"
+	"github.com/sigstore/model-signing/pkg/modelartifact"
+	"github.com/sigstore/model-signing/pkg/signing"
+	signingkey "github.com/sigstore/model-signing/pkg/signing/key"
+	"github.com/sigstore/model-signing/pkg/utils"
+	sigstoresign "github.com/sigstore/sigstore-go/pkg/sign"
 )
 
 // TestNewCertificateVerifier tests the creation of a certificate verifier.
@@ -189,6 +197,181 @@ func TestValidateSigningUsage(t *testing.T) {
 			}
 			if tt.wantErr && tt.wantErrMsgContains != "" && !strings.Contains(err.Error(), tt.wantErrMsgContains) {
 				t.Errorf("validateSigningUsage() error = %q, want it to contain %q", err.Error(), tt.wantErrMsgContains)
+			}
+		})
+	}
+}
+
+// fixedCertProvider is a sigstore-go CertificateProvider that returns a
+// pre-built certificate, allowing tests to sign bundles with certificates
+// of arbitrary validity windows.
+type fixedCertProvider struct {
+	der []byte
+}
+
+// GetCertificate returns the pre-built DER-encoded certificate.
+func (p *fixedCertProvider) GetCertificate(_ context.Context, _ sigstoresign.Keypair, _ *sigstoresign.CertificateProviderOptions) ([]byte, error) {
+	return p.der, nil
+}
+
+// writeCertValidityFixtures generates a CA (valid 10 years from now), a leaf
+// key, and leaf certificates with the given validity windows signed by that
+// CA. Returns the CA cert path, leaf key path, and the leaf certificates.
+func writeCertValidityFixtures(t *testing.T, dir string, windows ...[2]time.Time) (caPath, keyPath string, leaves []*x509.Certificate) {
+	t.Helper()
+
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("failed to generate CA key: %v", err)
+	}
+	now := time.Now()
+	caTemplate := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "test-ca"},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(10 * 365 * 24 * time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTemplate, caTemplate, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatalf("failed to create CA certificate: %v", err)
+	}
+	caPath = filepath.Join(dir, "ca.pem")
+	if err := os.WriteFile(caPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}), 0644); err != nil {
+		t.Fatal(err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("failed to generate leaf key: %v", err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(leafKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPath = filepath.Join(dir, "leafkey.pem")
+	if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	for i, window := range windows {
+		template := &x509.Certificate{
+			SerialNumber: big.NewInt(int64(i + 2)),
+			Subject:      pkix.Name{CommonName: "test-signer"},
+			NotBefore:    window[0],
+			NotAfter:     window[1],
+			KeyUsage:     x509.KeyUsageDigitalSignature,
+			ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageCodeSigning},
+		}
+		der, err := x509.CreateCertificate(rand.Reader, template, caCert, &leafKey.PublicKey, caKey)
+		if err != nil {
+			t.Fatalf("failed to create leaf certificate: %v", err)
+		}
+		leaf, err := x509.ParseCertificate(der)
+		if err != nil {
+			t.Fatal(err)
+		}
+		leaves = append(leaves, leaf)
+	}
+
+	return caPath, keyPath, leaves
+}
+
+// signBundleWithCert signs the model at modelPath into a bundle at sigPath,
+// using the given leaf certificate as verification material.
+func signBundleWithCert(t *testing.T, modelPath, sigPath, keyPath string, leaf *x509.Certificate) {
+	t.Helper()
+	m, err := modelartifact.Canonicalize(modelPath, modelartifact.Options{})
+	if err != nil {
+		t.Fatalf("failed to canonicalize: %v", err)
+	}
+	payload, err := modelartifact.MarshalPayload(m)
+	if err != nil {
+		t.Fatalf("failed to marshal payload: %v", err)
+	}
+
+	keypair, err := signingkey.NewModelKeypair(keyPath, "")
+	if err != nil {
+		t.Fatalf("failed to load keypair: %v", err)
+	}
+
+	content := &sigstoresign.DSSEData{
+		Data:        payload,
+		PayloadType: utils.InTotoJSONPayloadType,
+	}
+	bndl, err := sigstoresign.Bundle(content, keypair, sigstoresign.BundleOptions{
+		CertificateProvider: &fixedCertProvider{der: leaf.Raw},
+		Context:             context.Background(),
+	})
+	if err != nil {
+		t.Fatalf("failed to create bundle: %v", err)
+	}
+	if err := signing.WriteBundle(bndl, sigPath); err != nil {
+		t.Fatalf("failed to write bundle: %v", err)
+	}
+}
+
+// TestCertificateVerifier_VerifyRejectsOutOfWindowCerts verifies that
+// verification rejects signing certificates that are expired or not yet
+// valid at verification time (spec §8.2: the leaf certificate MUST be within
+// its validity period), and accepts certificates inside their window.
+func TestCertificateVerifier_VerifyRejectsOutOfWindowCerts(t *testing.T) {
+	now := time.Now()
+	tests := []struct {
+		name             string
+		notBefore        time.Time
+		notAfter         time.Time
+		wantVerifyErr    bool
+		wantErrSubstring string
+	}{
+		{"expired certificate", now.Add(-2 * time.Hour), now.Add(-time.Hour), true, "certificate has expired"},
+		{"not yet valid certificate", now.Add(time.Hour), now.Add(2 * time.Hour), true, "not yet valid"},
+		{"valid certificate", now.Add(-time.Hour), now.Add(time.Hour), false, ""},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			// Given a model signed with a leaf certificate of the given window
+			dir := t.TempDir()
+			modelDir := filepath.Join(dir, "model")
+			if err := os.MkdirAll(modelDir, 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(modelDir, "weights.bin"), []byte("model-weights-data"), 0644); err != nil {
+				t.Fatal(err)
+			}
+
+			caPath, keyPath, leaves := writeCertValidityFixtures(t, dir, [2]time.Time{tc.notBefore, tc.notAfter})
+			sigPath := filepath.Join(dir, "model.sig")
+			signBundleWithCert(t, modelDir, sigPath, keyPath, leaves[0])
+
+			// When verifying the bundle
+			verifier, err := NewCertificateVerifier(CertificateVerifierOptions{
+				ModelPath:        modelDir,
+				SignaturePath:    sigPath,
+				CertificateChain: []string{caPath},
+			})
+			if err != nil {
+				t.Fatalf("failed to create verifier: %v", err)
+			}
+			result, err := verifier.Verify(context.Background())
+
+			// Then out-of-window certificates are rejected, valid ones pass
+			if tc.wantVerifyErr {
+				if err == nil {
+					t.Fatalf("expected verification to fail, got success: %q", result.Message)
+				}
+				if !strings.Contains(err.Error(), tc.wantErrSubstring) {
+					t.Errorf("expected error containing %q, got: %v", tc.wantErrSubstring, err)
+				}
+			} else if err != nil {
+				t.Fatalf("expected verification to succeed, got: %v", err)
 			}
 		})
 	}
