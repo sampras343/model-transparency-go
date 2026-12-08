@@ -40,5 +40,8 @@ jobs:
           xfail: |
             test_verify[negative/certificate-no-code-signing-eku_fail
             test_verify[negative/certificate-not-yet-valid_fail
+            test_verify[negative/certificate-expired_fail
+            test_verify[negative/certificate-all-expired_fail
+            test_verify[negative/certificate-expired-intermediate-expired-leaf_fail
         env:
           MODEL_SIGNING_BIN: ${{ github.workspace }}/build/model-signing

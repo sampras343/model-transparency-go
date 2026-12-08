@@ -29,6 +29,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/sigstore/model-signing/pkg/logging"
 	"github.com/sigstore/model-signing/pkg/modelartifact"
@@ -203,11 +204,12 @@ func (cv *CertificateVerifier) extractAndVerifyCertificate(bndl *bundle.Bundle, 
 	}
 
 	// Verify the certificate chain.
-	// Use TSA timestamp if present, otherwise fall back to the signing
-	// certificate's NotBefore time so that verification succeeds for
-	// offline or long-lived certificates that may have expired by now.
-	// TODO(#130): revisit once the spec clarifies validity-period semantics.
-	verifyTime := signingCert.NotBefore
+	// Use TSA timestamp if present, otherwise verify against the current
+	// time so that expired or not-yet-valid certificates are rejected
+	// (spec §8.2: the leaf certificate MUST be within its validity period).
+	// A TSA timestamp from signing time still allows verification of
+	// signatures made with certificates that have since expired.
+	verifyTime := time.Now()
 	if tsTime, ok := verify.GetTimestampFromBundle(bndl); ok {
 		cv.logger.Debug("  Using TSA timestamp for chain verification: %s", tsTime)
 		verifyTime = tsTime
