@@ -56,6 +56,10 @@ type GenericHashEngine struct {
 // The factory parameter is a function that creates new hash.Hash instances.
 // The initialData parameter contains optional initial bytes to hash immediately.
 //
+// NewGenericHashEngine does not enforce native Go FIPS 140-3 mode; FIPS
+// algorithm restrictions apply only to registry-based selection through
+// hashengines.Create.
+//
 // Returns an error if the factory fails to create the hash instance.
 func NewGenericHashEngine(name string, size int, factory HashFactoryFunc, initialData []byte) (*GenericHashEngine, error) {
 	h, err := factory()

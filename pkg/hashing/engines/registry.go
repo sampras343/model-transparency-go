@@ -21,10 +21,16 @@
 package hashengines
 
 import (
+	"crypto/fips140"
+	"errors"
 	"fmt"
 	"sort"
 	"sync"
 )
+
+// ErrDisabledInFIPSMode reports that a hash algorithm cannot be selected
+// because native Go FIPS 140-3 mode is enabled.
+var ErrDisabledInFIPSMode = errors.New("disabled in FIPS mode (GODEBUG=fips140)")
 
 // HashEngineFactory is a function type that creates new hash engine instances.
 //
@@ -91,7 +97,9 @@ func MustRegister(algorithm string, factory HashEngineFactory) {
 // The algorithm parameter specifies the name of the hash algorithm (case-sensitive).
 //
 // Returns a new StreamingHashEngine instance, or an error if the algorithm is not
-// registered or if the factory fails to create the engine.
+// registered or if the factory fails to create the engine. When native Go FIPS
+// 140-3 mode is enabled, requesting "blake2b" returns an error wrapping
+// ErrDisabledInFIPSMode.
 func Create(algorithm string) (StreamingHashEngine, error) {
 	initRegistry()
 
@@ -100,6 +108,10 @@ func Create(algorithm string) (StreamingHashEngine, error) {
 	mu.RUnlock()
 
 	if !exists {
+		// The memory package does not register BLAKE2b in FIPS mode.
+		if algorithm == "blake2b" && fips140.Enabled() {
+			return nil, fmt.Errorf("unsupported hash algorithm: %s is %w", algorithm, ErrDisabledInFIPSMode)
+		}
 		supported := SupportedAlgorithms()
 		return nil, fmt.Errorf("unsupported hash algorithm: %s (supported: %v)",
 			algorithm, supported)

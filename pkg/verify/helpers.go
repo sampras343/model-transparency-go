@@ -15,6 +15,7 @@
 package verify
 
 import (
+	"crypto/fips140"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
@@ -27,6 +28,7 @@ import (
 	"time"
 
 	"github.com/digitorus/timestamp"
+	hashengines "github.com/sigstore/model-signing/pkg/hashing/engines"
 	"github.com/sigstore/model-signing/pkg/logging"
 	"github.com/sigstore/model-signing/pkg/manifest"
 	"github.com/sigstore/model-signing/pkg/modelartifact"
@@ -61,6 +63,10 @@ func LoadBundle(path string) (*bundle.Bundle, error) {
 // If ignoreUnsignedFiles is true, extra files in the model that are not
 // in the signed manifest are ignored (only missing files and mismatches
 // are considered errors).
+//
+// When native Go FIPS 140-3 mode is enabled, a signed manifest with any
+// BLAKE2b resource digest is rejected with an error wrapping
+// hashengines.ErrDisabledInFIPSMode.
 func CompareModelWithBundle(verifiedPayload []byte, modelPath string, opts modelartifact.Options, ignoreUnsignedFiles bool) error {
 	// Step 1: Unmarshal the verified payload into an expected manifest
 	expectedManifest, err := modelartifact.UnmarshalPayload(verifiedPayload)
@@ -119,6 +125,13 @@ func CompareModelWithBundle(verifiedPayload []byte, modelPath string, opts model
 	actualManifest, err := modelartifact.Canonicalize(modelPath, canonOpts)
 	if err != nil {
 		return fmt.Errorf("failed to canonicalize model: %w", err)
+	}
+
+	// The signed resource digests are checked separately from hash_type and
+	// the actual model, so a signed BLAKE2b label is rejected in FIPS mode
+	// whichever comparison is used.
+	if err := rejectBLAKE2bResourcesInFIPSMode(expectedManifest); err != nil {
+		return err
 	}
 
 	// Backward compat: legacy bundles (pre-v1.1) stored "." as the resource
@@ -343,6 +356,35 @@ func GetTimestampFromBundle(bndl *bundle.Bundle) (time.Time, bool) {
 	}
 
 	return earliest, found
+}
+
+// rejectBLAKE2bResourcesInFIPSMode returns an error wrapping
+// hashengines.ErrDisabledInFIPSMode if native Go FIPS 140-3 mode is enabled
+// and any resource digest in the signed manifest uses a BLAKE2b algorithm.
+func rejectBLAKE2bResourcesInFIPSMode(signed *manifest.Manifest) error {
+	if !fips140.Enabled() {
+		return nil
+	}
+	for _, rd := range signed.ResourceDescriptors() {
+		if algorithm := rd.Digest.Algorithm(); isBLAKE2bAlgorithm(algorithm) {
+			return fmt.Errorf("signed resource %q uses digest algorithm %s, which is %w",
+				rd.Identifier, algorithm, hashengines.ErrDisabledInFIPSMode)
+		}
+	}
+	return nil
+}
+
+// isBLAKE2bAlgorithm reports whether algorithm names BLAKE2b, either as the
+// canonical "blake2b" (optionally in the "<algorithm>-sharded-<size>" form)
+// or as an OCI "blake2b256", "blake2b384" or "blake2b512" digest algorithm.
+// The comparison is case-insensitive.
+func isBLAKE2bAlgorithm(algorithm string) bool {
+	base, _, _ := strings.Cut(strings.ToLower(algorithm), "-sharded-")
+	switch base {
+	case "blake2b", "blake2b256", "blake2b384", "blake2b512":
+		return true
+	}
+	return false
 }
 
 // normalizeLegacyDotResource handles backward compatibility with pre-v1.1

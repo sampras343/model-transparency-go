@@ -24,16 +24,19 @@ import (
 	"crypto/x509/pkix"
 	"encoding/asn1"
 	"encoding/json"
+	"errors"
 	"math/big"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/digitorus/timestamp"
+	"github.com/sigstore/model-signing/pkg/hashing/digests"
+	hashengines "github.com/sigstore/model-signing/pkg/hashing/engines"
+	"github.com/sigstore/model-signing/pkg/internal/testutil"
+	"github.com/sigstore/model-signing/pkg/manifest"
 	"github.com/sigstore/model-signing/pkg/modelartifact"
 	protobundle "github.com/sigstore/protobuf-specs/gen/pb-go/bundle/v1"
 	protocommon "github.com/sigstore/protobuf-specs/gen/pb-go/common/v1"
@@ -90,8 +93,9 @@ func TestCompareModelWithBundle_Blake2bRoundTrip(t *testing.T) {
 	// Verify with default opts (would use sha256 if bug is present)
 	err := CompareModelWithBundle(payload, modelPath, modelartifact.Options{}, false)
 	if fips140.Enabled() {
-		if err == nil || !strings.Contains(err.Error(), "unsupported hash algorithm: blake2b") {
-			t.Fatalf("CompareModelWithBundle error = %v, want unsupported BLAKE2b", err)
+		if !errors.Is(err, hashengines.ErrDisabledInFIPSMode) ||
+			!strings.Contains(err.Error(), "unsupported hash algorithm: blake2b") {
+			t.Fatalf("CompareModelWithBundle error = %v, want BLAKE2b disabled in FIPS mode", err)
 		}
 		return
 	}
@@ -125,8 +129,9 @@ func TestCompareModelWithBundle_Blake2bShardRoundTrip(t *testing.T) {
 
 	err := CompareModelWithBundle(payload, modelPath, modelartifact.Options{}, false)
 	if fips140.Enabled() {
-		if err == nil || !strings.Contains(err.Error(), "unsupported hash algorithm: blake2b") {
-			t.Fatalf("CompareModelWithBundle error = %v, want unsupported BLAKE2b", err)
+		if !errors.Is(err, hashengines.ErrDisabledInFIPSMode) ||
+			!strings.Contains(err.Error(), "unsupported hash algorithm: blake2b") {
+			t.Fatalf("CompareModelWithBundle error = %v, want BLAKE2b disabled in FIPS mode", err)
 		}
 		return
 	}
@@ -135,36 +140,242 @@ func TestCompareModelWithBundle_Blake2bShardRoundTrip(t *testing.T) {
 	}
 }
 
+// blake2PayloadRequestEnv carries a blake2PayloadRequest to
+// TestBLAKE2PayloadWriter when it runs as a subprocess.
+const blake2PayloadRequestEnv = "MODEL_SIGNING_TEST_BLAKE2_PAYLOAD_REQUEST"
+
+type blake2PayloadRequest struct {
+	ModelPath string
+	Options   modelartifact.Options
+	Output    string
+}
+
+// blake2PayloadForRuntime returns a payload canonicalized with opts. When
+// FIPS mode is enabled, the payload is created by TestBLAKE2PayloadWriter in
+// a FIPS-off subprocess so the caller can check that verification rejects it.
 func blake2PayloadForRuntime(t *testing.T, modelPath string, opts modelartifact.Options) []byte {
 	t.Helper()
-	const payloadEnv = "MODEL_SIGNING_TEST_BLAKE2_PAYLOAD"
 	if !fips140.Enabled() {
-		payload := signAndMarshal(t, modelPath, opts)
-		if destination := os.Getenv(payloadEnv); destination != "" {
-			if err := os.WriteFile(destination, payload, 0600); err != nil {
-				t.Fatal(err)
-			}
-		}
-		return payload
+		return signAndMarshal(t, modelPath, opts)
 	}
 
-	// Construct a genuine BLAKE2b payload in an off-mode process, then check
-	// that the enabled verifier rejects its requested hashing algorithm.
-	executable, err := os.Executable()
+	output := filepath.Join(t.TempDir(), "blake2-payload.json")
+	request, err := json.Marshal(blake2PayloadRequest{ModelPath: modelPath, Options: opts, Output: output})
 	if err != nil {
 		t.Fatal(err)
 	}
-	destination := filepath.Join(t.TempDir(), "blake2-payload.json")
-	cmd := exec.Command(executable, "-test.run=^"+regexp.QuoteMeta(t.Name())+"$")
-	cmd.Env = append(os.Environ(), "GODEBUG=fips140=off", payloadEnv+"="+destination)
-	if output, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("create off-mode BLAKE2b payload: %v\n%s", err, output)
-	}
-	payload, err := os.ReadFile(destination)
+	testutil.RunTestInSubprocess(t, "TestBLAKE2PayloadWriter", "off", blake2PayloadRequestEnv+"="+string(request))
+	payload, err := os.ReadFile(output)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return payload
+}
+
+// TestBLAKE2PayloadWriter writes a payload for blake2PayloadForRuntime.
+func TestBLAKE2PayloadWriter(t *testing.T) {
+	data := os.Getenv(blake2PayloadRequestEnv)
+	if data == "" {
+		t.Skip("run as a subprocess by blake2PayloadForRuntime")
+	}
+	if fips140.Enabled() {
+		t.Fatal("payload writer requires FIPS mode to be off")
+	}
+	var request blake2PayloadRequest
+	if err := json.Unmarshal([]byte(data), &request); err != nil {
+		t.Fatalf("decode payload request: %v", err)
+	}
+	payload := signAndMarshal(t, request.ModelPath, request.Options)
+	if err := os.WriteFile(request.Output, payload, 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+const (
+	testSHA256Digest  = "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+	testBLAKE2Digest  = "blake2b512:786a02f742015903c6c6fd852552d272912f4740e15847618a86e217f71f5419d25e1031afee585313896444934eb04b903a685b1448b755d56f701afe9be2ce"
+	testOCIBlobLayer  = "blob.bin"
+	testOCIModelLayer = "model.bin"
+)
+
+// createTestOCIManifest writes an OCI image manifest with the given config
+// digest and one layer per entry in layers (title to digest).
+func createTestOCIManifest(t *testing.T, configDigest string, layers map[string]string) string {
+	t.Helper()
+	type descriptor struct {
+		Digest      string            `json:"digest"`
+		Annotations map[string]string `json:"annotations,omitempty"`
+	}
+	var descriptors []descriptor
+	for _, title := range []string{testOCIModelLayer, testOCIBlobLayer} {
+		if digest, ok := layers[title]; ok {
+			descriptors = append(descriptors, descriptor{
+				Digest:      digest,
+				Annotations: map[string]string{"org.opencontainers.image.title": title},
+			})
+		}
+	}
+	data, err := json.Marshal(map[string]any{
+		"schemaVersion": 2,
+		"config":        descriptor{Digest: configDigest},
+		"layers":        descriptors,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "model.json")
+	if err := os.WriteFile(path, data, 0644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestCompareModelWithBundle_OCISHA256RoundTrip(t *testing.T) {
+	modelPath := createTestOCIManifest(t, testSHA256Digest, map[string]string{testOCIModelLayer: testSHA256Digest})
+	payload := signAndMarshal(t, modelPath, modelartifact.Options{})
+
+	if err := CompareModelWithBundle(payload, modelPath, modelartifact.Options{}, false); err != nil {
+		t.Fatalf("OCI round-trip failed: %v", err)
+	}
+}
+
+func TestCompareModelWithBundle_OCIBlake2bHashType(t *testing.T) {
+	modelPath := createTestOCIManifest(t, testSHA256Digest, map[string]string{testOCIModelLayer: testSHA256Digest})
+	payload := signAndMarshal(t, modelPath, modelartifact.Options{})
+
+	// OCI digests come from the manifest, so the bundle's hash_type must be
+	// checked on its own.
+	var raw map[string]any
+	if err := json.Unmarshal(payload, &raw); err != nil {
+		t.Fatal(err)
+	}
+	raw["predicate"].(map[string]any)["serialization"].(map[string]any)["hash_type"] = "blake2b"
+	payload, err := json.Marshal(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = CompareModelWithBundle(payload, modelPath, modelartifact.Options{}, false)
+	if fips140.Enabled() {
+		if !errors.Is(err, hashengines.ErrDisabledInFIPSMode) {
+			t.Fatalf("CompareModelWithBundle error = %v, want BLAKE2b disabled in FIPS mode", err)
+		}
+		return
+	}
+	if err != nil {
+		t.Fatalf("OCI round-trip with blake2b hash_type failed: %v", err)
+	}
+}
+
+func TestCompareModelWithBundle_OCIBlake2bDescriptors(t *testing.T) {
+	tests := []struct {
+		name         string
+		configDigest string
+		layers       map[string]string
+		ignorePaths  []string
+	}{
+		{
+			name:         "config",
+			configDigest: testBLAKE2Digest,
+			layers:       map[string]string{testOCIModelLayer: testSHA256Digest},
+		},
+		{
+			name:         "layer",
+			configDigest: testSHA256Digest,
+			layers:       map[string]string{testOCIModelLayer: testBLAKE2Digest},
+		},
+		{
+			name:         "ignored layer",
+			configDigest: testSHA256Digest,
+			layers:       map[string]string{testOCIModelLayer: testSHA256Digest, testOCIBlobLayer: testBLAKE2Digest},
+			ignorePaths:  []string{testOCIBlobLayer},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			modelPath := createTestOCIManifest(t, tt.configDigest, tt.layers)
+			opts := modelartifact.Options{IgnorePaths: tt.ignorePaths}
+			payload := blake2PayloadForRuntime(t, modelPath, opts)
+
+			// OCI payloads do not record ignore_paths, so pass them again.
+			err := CompareModelWithBundle(payload, modelPath, opts, false)
+			if fips140.Enabled() {
+				if !errors.Is(err, hashengines.ErrDisabledInFIPSMode) {
+					t.Fatalf("CompareModelWithBundle error = %v, want BLAKE2b disabled in FIPS mode", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("OCI round-trip failed: %v", err)
+			}
+		})
+	}
+}
+
+// TestCompareModelWithBundle_SignedBLAKE2bResourceFIPSModes checks that a
+// signed resource digest labeled BLAKE2b is rejected in FIPS mode even though
+// the bundle's hash_type is SHA-256 and the OCI manifest has only SHA-256 digests.
+// The signed digest values differ from the model's, so with FIPS mode off
+// verification reports an ordinary mismatch.
+func TestCompareModelWithBundle_SignedBLAKE2bResourceFIPSModes(t *testing.T) {
+	const modeEnv = "MODEL_SIGNING_TEST_FIPS_SIGNED_RESOURCE_MODE"
+	mode := os.Getenv(modeEnv)
+	if mode == "" {
+		for _, mode := range []string{"off", "on", "only"} {
+			t.Run(mode, func(t *testing.T) {
+				testutil.RunTestInSubprocess(t, "TestCompareModelWithBundle_SignedBLAKE2bResourceFIPSModes", mode, modeEnv+"="+mode)
+			})
+		}
+		return
+	}
+	fipsEnabled := mode != "off"
+	if fips140.Enabled() != fipsEnabled {
+		t.Fatalf("FIPS enabled = %t, want %t for %s", fips140.Enabled(), fipsEnabled, mode)
+	}
+
+	tests := []struct {
+		algorithm string
+		size      int
+		blake2b   bool
+	}{
+		{algorithm: "blake2b", size: 64, blake2b: true},
+		{algorithm: "BLAKE2b", size: 64, blake2b: true},
+		{algorithm: "blake2b-sharded-1024", size: 64, blake2b: true},
+		{algorithm: "blake2b256", size: 32, blake2b: true},
+		{algorithm: "BLAKE2B384", size: 48, blake2b: true},
+		{algorithm: "blake2b512", size: 64, blake2b: true},
+		{algorithm: "sha256", size: 32},
+	}
+	for _, tt := range tests {
+		t.Run(tt.algorithm, func(t *testing.T) {
+			modelPath := createTestOCIManifest(t, testSHA256Digest, map[string]string{testOCIModelLayer: testSHA256Digest})
+			signed := manifest.NewManifest("model", []manifest.ManifestItem{
+				manifest.NewFileManifestItem(testOCIModelLayer, digests.NewDigest(tt.algorithm, make([]byte, tt.size))),
+			}, manifest.NewFileSerialization("sha256", false, nil))
+			payload, err := modelartifact.MarshalPayload(signed)
+			if err != nil {
+				t.Fatalf("failed to marshal payload: %v", err)
+			}
+
+			opts := modelartifact.Options{IgnorePaths: []string{"config.json"}}
+			for _, ignoreUnsignedFiles := range []bool{false, true} {
+				err := CompareModelWithBundle(payload, modelPath, opts, ignoreUnsignedFiles)
+				if tt.blake2b && fipsEnabled {
+					if !errors.Is(err, hashengines.ErrDisabledInFIPSMode) ||
+						!strings.Contains(err.Error(), `signed resource "`+testOCIModelLayer+`" uses digest algorithm `+tt.algorithm) {
+						t.Fatalf("ignoreUnsignedFiles=%t: CompareModelWithBundle error = %v, want signed %s resource disabled in FIPS mode",
+							ignoreUnsignedFiles, err, tt.algorithm)
+					}
+					continue
+				}
+				if errors.Is(err, hashengines.ErrDisabledInFIPSMode) ||
+					err == nil || !strings.Contains(err.Error(), "hash mismatch for '"+testOCIModelLayer+"'") {
+					t.Fatalf("ignoreUnsignedFiles=%t: CompareModelWithBundle error = %v, want an ordinary hash mismatch",
+						ignoreUnsignedFiles, err)
+				}
+			}
+		})
+	}
 }
 
 func TestCompareModelWithBundle_ShardMethodMissingSizeRejects(t *testing.T) {

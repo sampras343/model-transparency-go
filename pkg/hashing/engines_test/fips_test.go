@@ -16,13 +16,14 @@ package engines_test
 
 import (
 	"crypto/fips140"
+	"errors"
 	"os"
-	"os/exec"
 	"slices"
 	"strings"
 	"testing"
 
 	hashengines "github.com/sigstore/model-signing/pkg/hashing/engines"
+	"github.com/sigstore/model-signing/pkg/internal/testutil"
 )
 
 func TestBLAKE2RegistrationFIPSModes(t *testing.T) {
@@ -43,26 +44,22 @@ func TestBLAKE2RegistrationFIPSModes(t *testing.T) {
 			if err == nil || engine != nil {
 				t.Fatalf("Create(blake2b) = (%v, %v), want unsupported algorithm", engine, err)
 			}
-			if !strings.Contains(err.Error(), "unsupported hash algorithm: blake2b") {
-				t.Fatalf("Create(blake2b) error = %v, want unsupported algorithm", err)
+			if !errors.Is(err, hashengines.ErrDisabledInFIPSMode) ||
+				!strings.Contains(err.Error(), "unsupported hash algorithm: blake2b") {
+				t.Fatalf("Create(blake2b) error = %v, want unsupported algorithm disabled in FIPS mode", err)
 			}
 		} else if err != nil || engine == nil {
 			t.Fatalf("Create(blake2b) = (%v, %v), want an engine", engine, err)
 		}
+		if _, err := hashengines.Create("md5"); err == nil || errors.Is(err, hashengines.ErrDisabledInFIPSMode) {
+			t.Fatalf("Create(md5) error = %v, want an ordinary unsupported algorithm error", err)
+		}
 		return
 	}
 
-	executable, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
 	for _, mode := range []string{"off", "on", "only"} {
 		t.Run(mode, func(t *testing.T) {
-			cmd := exec.Command(executable, "-test.run=^TestBLAKE2RegistrationFIPSModes$")
-			cmd.Env = append(os.Environ(), "GODEBUG=fips140="+mode, modeEnv+"="+mode)
-			if output, err := cmd.CombinedOutput(); err != nil {
-				t.Fatalf("FIPS mode %s: %v\n%s", mode, err, output)
-			}
+			testutil.RunTestInSubprocess(t, "TestBLAKE2RegistrationFIPSModes", mode, modeEnv+"="+mode)
 		})
 	}
 }
