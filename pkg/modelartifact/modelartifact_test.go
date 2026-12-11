@@ -681,3 +681,78 @@ func TestUnmarshalPayload_DuplicateResourceNamesRejected(t *testing.T) {
 		t.Fatalf("expected sort order error, got: %v", err)
 	}
 }
+
+// TestCanonicalizeSymlinkToDirectoryRejected verifies that a symlink to a
+// directory inside the model is rejected during serialization when
+// allow_symlinks is enabled, instead of being silently left out of the
+// manifest.
+func TestCanonicalizeSymlinkToDirectoryRejected(t *testing.T) {
+	// Given a model containing a regular file, a subdirectory with a file,
+	// and a symlink pointing to that subdirectory
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "real.txt"), []byte("data"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	subdir := filepath.Join(dir, "subdir")
+	if err := os.Mkdir(subdir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subdir, "file.txt"), []byte("nested"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(subdir, filepath.Join(dir, "linkdir")); err != nil {
+		t.Skip("symlinks not supported on this platform")
+	}
+
+	// When canonicalizing with symlinks allowed
+	_, err := Canonicalize(dir, Options{AllowSymlinks: true})
+
+	// Then serialization fails with a clear error instead of skipping the link
+	if err == nil {
+		t.Fatal("expected error for symlink to directory with allow_symlinks=true")
+	}
+	if !strings.Contains(err.Error(), "symbolic link to a directory") {
+		t.Errorf("expected error to explain the symlink-to-directory rejection, got: %v", err)
+	}
+}
+
+// TestCanonicalizeSymlinkToFileSyncRoundTrip verifies that a symlink to a
+// regular file still signs and verifies when allow_symlinks is enabled: the
+// manifest produced at signing time matches the one rebuilt from the payload
+// at verification time.
+func TestCanonicalizeSymlinkToFileSyncRoundTrip(t *testing.T) {
+	// Given a model with a regular file and a symlink to it
+	dir := t.TempDir()
+	target := filepath.Join(dir, "real.txt")
+	if err := os.WriteFile(target, []byte("data"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(dir, "link.txt")); err != nil {
+		t.Skip("symlinks not supported on this platform")
+	}
+
+	// When signing: build the manifest and marshal its payload
+	signed, err := Canonicalize(dir, Options{AllowSymlinks: true})
+	if err != nil {
+		t.Fatalf("unexpected error at signing: %v", err)
+	}
+	payload, err := MarshalPayload(signed)
+	if err != nil {
+		t.Fatalf("unexpected error marshaling payload: %v", err)
+	}
+	expected, err := UnmarshalPayload(payload)
+	if err != nil {
+		t.Fatalf("unexpected error unmarshaling payload: %v", err)
+	}
+
+	// And verifying: rebuild the manifest from the model
+	actual, err := Canonicalize(dir, Options{AllowSymlinks: true})
+	if err != nil {
+		t.Fatalf("unexpected error at verification: %v", err)
+	}
+
+	// Then both manifests match
+	if err := Compare(actual, expected); err != nil {
+		t.Errorf("expected round-trip manifests to match, got: %v", err)
+	}
+}

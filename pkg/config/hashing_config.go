@@ -31,6 +31,12 @@ import (
 	"github.com/sigstore/model-signing/pkg/utils"
 )
 
+// ErrSymlinkToDirectory is returned when a symbolic link resolves to a
+// directory during serialization. The walk never descends into such a link,
+// so accepting it would silently leave every file under it out of the
+// manifest.
+var ErrSymlinkToDirectory = errors.New("symbolic link to a directory: files under it would not be serialized")
+
 // ErrSymlinkNotAllowed is returned when a symbolic link is encountered during
 // file enumeration and allow_symlinks is false (the default per OMS spec §6.1.1).
 var ErrSymlinkNotAllowed = errors.New("symbolic link encountered but allow_symlinks is false")
@@ -333,6 +339,19 @@ func (c *HashingConfig) walkDirectory(modelPath string) ([]string, error) {
 			targetInfo, err := os.Stat(target)
 			if err != nil {
 				return fmt.Errorf("failed to stat symlink target %s: %w", target, err)
+			}
+			if targetInfo.IsDir() {
+				// The model root itself may be a symlink to a directory;
+				// only symlinks inside the model are rejected. Skipping the
+				// root keeps the existing behavior (the walk found no files).
+				if path == modelPath {
+					return nil
+				}
+				relPath, relErr := filepath.Rel(modelPath, path)
+				if relErr != nil {
+					relPath = path
+				}
+				return fmt.Errorf("%w: %s", ErrSymlinkToDirectory, relPath)
 			}
 			if !targetInfo.Mode().IsRegular() {
 				return nil
