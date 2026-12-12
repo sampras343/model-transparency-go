@@ -154,6 +154,33 @@ func TestComputeDiff_HashMismatch(t *testing.T) {
 	}
 }
 
+func TestComputeDiff_AlgorithmMismatch(t *testing.T) {
+	value := []byte{0x01, 0x02, 0x03}
+	expectedDigest := digests.NewDigest("sha256", value)
+	actualDigest := digests.NewDigest("sha512", value)
+
+	serType := NewFileSerialization("sha256", false, nil)
+	actual := NewManifest("test-model", []ManifestItem{NewFileManifestItem("file.txt", actualDigest)}, serType)
+	expected := NewManifest("test-model", []ManifestItem{NewFileManifestItem("file.txt", expectedDigest)}, serType)
+
+	diff := ComputeDiff(actual, expected)
+
+	if len(diff.ExtraFiles) != 0 || len(diff.MissingFiles) != 0 {
+		t.Errorf("Expected no extra or missing files, got: extra=%v, missing=%v", diff.ExtraFiles, diff.MissingFiles)
+	}
+	if len(diff.Mismatches) != 1 {
+		t.Fatalf("Expected 1 mismatch for digests with equal values but different algorithms, got: %v", diff.Mismatches)
+	}
+	want := HashMismatch{
+		Identifier:   "file.txt",
+		ExpectedHash: expectedDigest.String(),
+		ActualHash:   actualDigest.String(),
+	}
+	if diff.Mismatches[0] != want {
+		t.Errorf("Expected mismatch %+v, got: %+v", want, diff.Mismatches[0])
+	}
+}
+
 func TestComputeDiff_MultipleDifferences(t *testing.T) {
 	digest1 := digests.NewDigest("sha256", []byte{0x01, 0x02, 0x03})
 	digest2 := digests.NewDigest("sha256", []byte{0x04, 0x05, 0x06})

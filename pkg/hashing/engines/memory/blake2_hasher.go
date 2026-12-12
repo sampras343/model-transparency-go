@@ -15,6 +15,7 @@
 package memory
 
 import (
+	"crypto/fips140"
 	"hash"
 
 	hashengines "github.com/sigstore/model-signing/pkg/hashing/engines"
@@ -22,6 +23,12 @@ import (
 )
 
 func init() {
+	// BLAKE2b is not a FIPS-approved algorithm, so it is not offered through
+	// the hash engine registry when native Go FIPS 140-3 mode is enabled.
+	if fips140.Enabled() {
+		return
+	}
+
 	// Register BLAKE2b hash engine
 	hashengines.MustRegister("blake2b", func() (hashengines.StreamingHashEngine, error) {
 		return NewBLAKE2(nil)
@@ -32,12 +39,20 @@ func init() {
 //
 // This type maintains backward compatibility while using the generic implementation
 // to eliminate code duplication. BLAKE2b-512 produces 512-bit (64-byte) digests.
+//
+// FIPS 140-3 restrictions apply only to registry-based selection (see
+// hashengines.Create); this type and NewBLAKE2 do not check FIPS mode.
 type BLAKE2 = GenericHashEngine
 
 // NewBLAKE2 creates a new BLAKE2b-512 hash engine.
 //
 // The initialData parameter contains optional initial bytes to hash immediately.
 // If initialData is non-nil and non-empty, it is written to the hash state.
+//
+// NewBLAKE2 does not enforce native Go FIPS 140-3 mode. When FIPS mode is
+// enabled, "blake2b" is not registered and hashengines.Create rejects it, but
+// callers that construct this engine directly remain responsible for their
+// own algorithm policy.
 //
 // Returns a configured BLAKE2 engine ready to compute BLAKE2b-512 digests.
 func NewBLAKE2(initialData []byte) (*BLAKE2, error) {

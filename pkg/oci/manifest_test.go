@@ -15,9 +15,14 @@
 package oci
 
 import (
+	"crypto/fips140"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	hashengines "github.com/sigstore/model-signing/pkg/hashing/engines"
 )
 
 func TestParseManifest(t *testing.T) {
@@ -170,6 +175,48 @@ func TestImageManifest_Validate(t *testing.T) {
 				t.Errorf("Validate() error = %v, wantErr %v", err, tt.wantErr)
 			}
 		})
+	}
+}
+
+func TestImageManifest_ValidateFIPSDigestAlgorithms(t *testing.T) {
+	digests := map[string]string{
+		"sha256":     "sha256:" + strings.Repeat("ab", 32),
+		"sha384":     "sha384:" + strings.Repeat("ab", 48),
+		"sha512":     "sha512:" + strings.Repeat("ab", 64),
+		"blake2b256": "blake2b256:" + strings.Repeat("ab", 32),
+		"blake2b384": "blake2b384:" + strings.Repeat("ab", 48),
+		"blake2b512": "blake2b512:" + strings.Repeat("ab", 64),
+	}
+	sha256Digest := digests["sha256"]
+	for _, algorithm := range []string{"sha256", "sha384", "sha512", "blake2b256", "blake2b384", "blake2b512"} {
+		wantDisabled := strings.HasPrefix(algorithm, "blake2b") && fips140.Enabled()
+		descriptors := map[string]*ImageManifest{
+			"config": {
+				SchemaVersion: 2,
+				Config:        Descriptor{Digest: digests[algorithm]},
+				Layers:        []Descriptor{{Digest: sha256Digest}},
+			},
+			// The disallowed digest is not the first layer, so every layer is checked.
+			"layer": {
+				SchemaVersion: 2,
+				Config:        Descriptor{Digest: sha256Digest},
+				Layers:        []Descriptor{{Digest: sha256Digest}, {Digest: digests[algorithm]}},
+			},
+		}
+		for _, descriptor := range []string{"config", "layer"} {
+			t.Run(algorithm+" "+descriptor, func(t *testing.T) {
+				err := descriptors[descriptor].Validate()
+				if wantDisabled {
+					if !errors.Is(err, hashengines.ErrDisabledInFIPSMode) {
+						t.Fatalf("Validate() error = %v, want %s disabled in FIPS mode", err, algorithm)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("Validate() error = %v", err)
+				}
+			})
+		}
 	}
 }
 

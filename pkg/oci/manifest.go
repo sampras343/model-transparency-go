@@ -17,6 +17,7 @@
 package oci
 
 import (
+	"crypto/fips140"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -25,6 +26,7 @@ import (
 	"strings"
 
 	"github.com/sigstore/model-signing/pkg/hashing/digests"
+	hashengines "github.com/sigstore/model-signing/pkg/hashing/engines"
 	"github.com/sigstore/model-signing/pkg/manifest"
 	"github.com/sigstore/model-signing/pkg/utils"
 )
@@ -66,6 +68,9 @@ func LoadManifest(path string) (*ImageManifest, error) {
 }
 
 // Validate checks if the manifest is a valid OCI image manifest.
+//
+// When native Go FIPS 140-3 mode is enabled, BLAKE2b config or layer digests
+// are rejected with an error wrapping hashengines.ErrDisabledInFIPSMode.
 func (m *ImageManifest) Validate() error {
 	// Check schema version (OCI image manifest uses version 2)
 	if m.SchemaVersion != 2 {
@@ -109,8 +114,12 @@ func validateDigestFormat(digest string) error {
 
 	// Validate algorithm
 	switch algorithm {
-	case "sha256", "sha384", "sha512", "blake2b256", "blake2b384", "blake2b512":
+	case "sha256", "sha384", "sha512":
 		// Valid algorithms
+	case "blake2b256", "blake2b384", "blake2b512":
+		if fips140.Enabled() {
+			return fmt.Errorf("digest algorithm %s is %w", algorithm, hashengines.ErrDisabledInFIPSMode)
+		}
 	default:
 		return fmt.Errorf("unsupported digest algorithm: %s", algorithm)
 	}

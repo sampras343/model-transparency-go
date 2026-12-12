@@ -15,10 +15,14 @@
 package signing
 
 import (
+	"crypto/fips140"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
+	hashengines "github.com/sigstore/model-signing/pkg/hashing/engines"
 	"github.com/sigstore/model-signing/pkg/logging"
 	"github.com/sigstore/model-signing/pkg/modelartifact"
 )
@@ -39,6 +43,16 @@ func TestPreparePayload_ForwardsHashAlgorithm(t *testing.T) {
 	m, payload, err := PreparePayload(modelDir, sigPath, modelartifact.Options{
 		HashAlgorithm: "blake2b",
 	}, logging.EnsureLogger(nil))
+	if fips140.Enabled() {
+		if !errors.Is(err, hashengines.ErrDisabledInFIPSMode) ||
+			!strings.Contains(err.Error(), "unsupported hash algorithm: blake2b") {
+			t.Fatalf("PreparePayload error = %v, want BLAKE2b disabled in FIPS mode", err)
+		}
+		if m != nil || payload != nil {
+			t.Fatal("expected nil manifest and payload for unsupported BLAKE2b")
+		}
+		return
+	}
 	if err != nil {
 		t.Fatalf("PreparePayload failed: %v", err)
 	}
