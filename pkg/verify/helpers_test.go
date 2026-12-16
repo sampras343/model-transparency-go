@@ -23,14 +23,17 @@ import (
 	"crypto/x509/pkix"
 	"encoding/asn1"
 	"encoding/json"
+	"fmt"
 	"math/big"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/digitorus/timestamp"
+	"github.com/sigstore/model-signing/pkg/logging"
 	"github.com/sigstore/model-signing/pkg/modelartifact"
 	protobundle "github.com/sigstore/protobuf-specs/gen/pb-go/bundle/v1"
 	protocommon "github.com/sigstore/protobuf-specs/gen/pb-go/common/v1"
@@ -496,4 +499,71 @@ func FuzzExtractCertChainFromJSON(f *testing.F) {
 	f.Fuzz(func(t *testing.T, data []byte) {
 		_, _ = extractCertChainFromJSON(data)
 	})
+}
+
+// capturingWarnLogger records warnings emitted through a logging.Logger.
+type capturingWarnLogger struct {
+	mu       sync.Mutex
+	warnings []string
+}
+
+func (l *capturingWarnLogger) Debug(string, ...interface{})                     {}
+func (l *capturingWarnLogger) Debugln(string)                                   {}
+func (l *capturingWarnLogger) Info(string, ...interface{})                      {}
+func (l *capturingWarnLogger) Infoln(string)                                    {}
+func (l *capturingWarnLogger) Error(string, ...interface{})                     {}
+func (l *capturingWarnLogger) Errorln(string)                                   {}
+func (l *capturingWarnLogger) GetLevel() logging.LogLevel                       { return logging.LevelDebug }
+func (l *capturingWarnLogger) Silent() bool                                     { return false }
+func (l *capturingWarnLogger) WithField(string, interface{}) logging.Logger     { return l }
+func (l *capturingWarnLogger) WithFields(map[string]interface{}) logging.Logger { return l }
+
+func (l *capturingWarnLogger) Warn(format string, args ...interface{}) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.warnings = append(l.warnings, fmt.Sprintf(format, args...))
+}
+
+func (l *capturingWarnLogger) Warnln(msg string) {
+	l.Warn("%s", msg)
+}
+
+// Warnings returns the warnings captured so far.
+func (l *capturingWarnLogger) Warnings() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]string{}, l.warnings...)
+}
+
+// TestCompareModelWithBundleSymlinkReplayNoWarning verifies that
+// verification of a bundle recorded with allow_symlinks=true stays
+// warning-free: the deprecation applies to the signing path only.
+func TestCompareModelWithBundleSymlinkReplayNoWarning(t *testing.T) {
+	// Given a signed payload produced with symlinks allowed
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "real.txt"), []byte("data"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(dir, "real.txt"), filepath.Join(dir, "link.txt")); err != nil {
+		t.Skip("symlinks not supported on this platform")
+	}
+	signed, err := modelartifact.Canonicalize(dir, modelartifact.Options{AllowSymlinks: true})
+	if err != nil {
+		t.Fatalf("unexpected error canonicalizing: %v", err)
+	}
+	payload, err := modelartifact.MarshalPayload(signed)
+	if err != nil {
+		t.Fatalf("unexpected error marshaling payload: %v", err)
+	}
+
+	// When verifying the payload against the model
+	logger := &capturingWarnLogger{}
+	if err := CompareModelWithBundle(payload, dir, modelartifact.Options{Logger: logger}, false); err != nil {
+		t.Fatalf("unexpected error verifying: %v", err)
+	}
+
+	// Then no deprecation warning was emitted during verification
+	if warnings := logger.Warnings(); len(warnings) != 0 {
+		t.Errorf("expected no warnings during verification replay, got %v", warnings)
+	}
 }
