@@ -31,6 +31,11 @@ import (
 	"github.com/sigstore/model-signing/pkg/utils"
 )
 
+// ErrBrokenSymlink is returned when a symbolic link points to a missing
+// target during serialization. Skipping it would leave it out of the
+// manifest at signing and leave it unreported at verification.
+var ErrBrokenSymlink = errors.New("broken symbolic link: target does not exist")
+
 // ErrSymlinkToDirectory is returned when a symbolic link resolves to a
 // directory during serialization. The walk never descends into such a link,
 // so accepting it would silently leave every file under it out of the
@@ -329,8 +334,19 @@ func (c *HashingConfig) walkDirectory(modelPath string) ([]string, error) {
 			}
 			target, err := filepath.EvalSymlinks(path)
 			if err != nil {
-				// EvalSymlinks fails on cycles (OMS spec §6.1.1)
-				c.warnf("symlink cycle or broken link: %s: %v", path, err)
+				// A link whose target does not exist is broken: skipping it
+				// would leave it out of the manifest at signing and leave it
+				// unreported at verification, so it must fail like any other
+				// unusable path. Cycles and other unresolvable links keep the
+				// warn-and-skip behavior (OMS spec §6.1.1).
+				if errors.Is(err, fs.ErrNotExist) {
+					relPath, relErr := filepath.Rel(modelPath, path)
+					if relErr != nil {
+						relPath = path
+					}
+					return fmt.Errorf("%w: %s", ErrBrokenSymlink, relPath)
+				}
+				c.warnf("symlink cycle or unresolvable link: %s: %v", path, err)
 				return nil
 			}
 			if !strings.HasPrefix(filepath.Clean(target)+string(filepath.Separator), absModelRoot) {
