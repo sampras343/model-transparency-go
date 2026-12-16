@@ -24,6 +24,7 @@ import (
 	"encoding/asn1"
 	"encoding/pem"
 	"math/big"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -372,6 +373,119 @@ func TestCertificateVerifier_VerifyRejectsOutOfWindowCerts(t *testing.T) {
 				}
 			} else if err != nil {
 				t.Fatalf("expected verification to succeed, got: %v", err)
+			}
+		})
+	}
+}
+
+// generateTestCertWithURIs generates a self-signed test certificate carrying
+// the given SubjectAltName URIs.
+func generateTestCertWithURIs(t *testing.T, uris []string) *x509.Certificate {
+	t.Helper()
+
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("failed to generate key: %v", err)
+	}
+
+	parsed := make([]*url.URL, 0, len(uris))
+	for _, raw := range uris {
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatalf("failed to parse URI %q: %v", raw, err)
+		}
+		parsed = append(parsed, u)
+	}
+
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "test-cert"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(10 * 365 * 24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		URIs:         parsed,
+	}
+
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("failed to create certificate: %v", err)
+	}
+
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatalf("failed to parse certificate: %v", err)
+	}
+	return cert
+}
+
+// TestValidateSANURIs verifies SAN URI pinning: every expected URI must be
+// present in the certificate's SubjectAltName, an empty expectation is a
+// no-op, and failures name the missing URIs.
+func TestValidateSANURIs(t *testing.T) {
+	tests := []struct {
+		name               string
+		certURIs           []string
+		expected           []string
+		wantErr            bool
+		wantErrMsgContains string
+	}{
+		{
+			name:     "no expectation is a no-op",
+			certURIs: nil,
+		},
+		{
+			name:     "no expectation ignores present URIs",
+			certURIs: []string{"spiffe://prod/example/service"},
+		},
+		{
+			name:     "matching URI passes",
+			certURIs: []string{"spiffe://prod/example/service"},
+			expected: []string{"spiffe://prod/example/service"},
+		},
+		{
+			name:     "matching URI among several passes",
+			certURIs: []string{"https://example.com/a", "spiffe://prod/example/service"},
+			expected: []string{"spiffe://prod/example/service"},
+		},
+		{
+			name:     "multiple expected URIs all present passes",
+			certURIs: []string{"spiffe://prod/a", "spiffe://prod/b", "https://example.com/c"},
+			expected: []string{"spiffe://prod/a", "spiffe://prod/b"},
+		},
+		{
+			name:               "missing URI is rejected",
+			certURIs:           []string{"spiffe://prod/other"},
+			expected:           []string{"spiffe://prod/example/service"},
+			wantErr:            true,
+			wantErrMsgContains: "spiffe://prod/example/service",
+		},
+		{
+			name:               "partially matching URIs are rejected",
+			certURIs:           []string{"spiffe://prod/a"},
+			expected:           []string{"spiffe://prod/a", "spiffe://prod/b"},
+			wantErr:            true,
+			wantErrMsgContains: "spiffe://prod/b",
+		},
+		{
+			name:               "certificate without SAN URIs is rejected",
+			certURIs:           nil,
+			expected:           []string{"spiffe://prod/example/service"},
+			wantErr:            true,
+			wantErrMsgContains: "no SubjectAlternativeName URIs",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cert := generateTestCertWithURIs(t, tt.certURIs)
+
+			err := validateSANURIs(cert, tt.expected)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("validateSANURIs() error = %v, wantErr %v", err, tt.wantErr)
+				return
+			}
+			if tt.wantErr && tt.wantErrMsgContains != "" && !strings.Contains(err.Error(), tt.wantErrMsgContains) {
+				t.Errorf("validateSANURIs() error = %q, want it to contain %q", err.Error(), tt.wantErrMsgContains)
 			}
 		})
 	}

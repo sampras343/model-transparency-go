@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -50,6 +51,7 @@ type CertificateVerifierOptions struct {
 	Logger              logging.Logger // Logger is used for debug and info output.
 	CertificateChain    []string       // CertificateChain is the list of certificate paths for verification.
 	LogFingerprints     bool           // LogFingerprints indicates whether to log certificate fingerprints.
+	ExpectedSANURIs     []string       // ExpectedSANURIs are URIs that must appear in the signing certificate's SubjectAltName.
 }
 
 // CertificateVerifier provides high-level verification with validation.
@@ -230,7 +232,51 @@ func (cv *CertificateVerifier) extractAndVerifyCertificate(bndl *bundle.Bundle, 
 		return nil, err
 	}
 
+	// Check that the certificate identifies the expected signer
+	if err := validateSANURIs(signingCert, cv.opts.ExpectedSANURIs); err != nil {
+		return nil, err
+	}
+
 	return signingCert, nil
+}
+
+// validateSANURIs asserts the leaf certificate's SubjectAltName carries every
+// expected URI.
+//
+// Chain-of-trust proves the CA vouched for some leaf, not which one. When the
+// caller declares expected SAN URIs (a SPIFFE ID, for example), the signing
+// certificate must carry them, otherwise a different but still CA-issued key
+// could produce accepted signatures.
+func validateSANURIs(cert *x509.Certificate, expected []string) error {
+	if len(expected) == 0 {
+		return nil
+	}
+
+	if len(cert.URIs) == 0 {
+		return fmt.Errorf("signing certificate has no SubjectAlternativeName URIs; cannot verify expected signer identity")
+	}
+
+	present := make(map[string]struct{}, len(cert.URIs))
+	actual := make([]string, 0, len(cert.URIs))
+	for _, u := range cert.URIs {
+		present[u.String()] = struct{}{}
+		actual = append(actual, u.String())
+	}
+
+	var missing []string
+	for _, want := range expected {
+		if _, ok := present[want]; !ok {
+			missing = append(missing, want)
+		}
+	}
+
+	if len(missing) > 0 {
+		sort.Strings(missing)
+		sort.Strings(actual)
+		return fmt.Errorf("signing certificate SubjectAltName is missing expected URI(s): %v (present: %v)", missing, actual)
+	}
+
+	return nil
 }
 
 // verifySignature verifies the DSSE signature in the bundle using the signing
