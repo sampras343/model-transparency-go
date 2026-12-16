@@ -34,11 +34,30 @@ type ModelPathFlags struct {
 	AllowSymlinks bool
 }
 
+// AllowSymlinksSigningUsage is the help text for --allow-symlinks on signing
+// commands, where following symlinks is deprecated.
+const AllowSymlinksSigningUsage = "[DEPRECATED] Allow following symlinks when signing files. This option will be removed in a future release."
+
 // AddFlags adds model path flags to the cobra command.
+//
+// This registers the verification wording for --allow-symlinks; signing
+// commands use AddSigningFlags instead, where the option is deprecated.
 func (o *ModelPathFlags) AddFlags(cmd *cobra.Command) {
+	o.addFlags(cmd, "Whether to allow following symlinks when signing or verifying files.")
+}
+
+// AddSigningFlags adds model path flags to a signing command, marking
+// --allow-symlinks as deprecated. The option stays functional.
+func (o *ModelPathFlags) AddSigningFlags(cmd *cobra.Command) {
+	o.addFlags(cmd, AllowSymlinksSigningUsage)
+}
+
+// addFlags registers the model path flags with the given --allow-symlinks
+// help text, which differs between signing and verification commands.
+func (o *ModelPathFlags) addFlags(cmd *cobra.Command, allowSymlinksUsage string) {
 	cmd.Flags().StringSliceVar(&o.IgnorePaths, "ignore-paths", nil, "File paths to ignore when signing or verifying.")
 	cmd.Flags().BoolVar(&o.IgnoreGitPaths, "ignore-git-paths", true, "Ignore git-related files when signing or verifying. [default: true]")
-	cmd.Flags().BoolVar(&o.AllowSymlinks, "allow-symlinks", false, "Whether to allow following symlinks when signing or verifying files.")
+	cmd.Flags().BoolVar(&o.AllowSymlinks, "allow-symlinks", false, allowSymlinksUsage)
 }
 
 // SignatureOutputFlags contains the signature path flag for signing commands.

@@ -43,7 +43,8 @@ type SigstoreSignOptions struct {
 
 // AddFlags adds Sigstore signing flags to the cobra command.
 func (o *SigstoreSignOptions) AddFlags(cmd *cobra.Command) {
-	AddAllFlags(cmd, &o.ModelPathFlags, &o.SignatureOutputFlags, &o.SigstoreFlags, &o.TSAFlags)
+	o.AddSigningFlags(cmd)
+	AddAllFlags(cmd, &o.SignatureOutputFlags, &o.SigstoreFlags, &o.TSAFlags)
 
 	cmd.Flags().BoolVar(&o.OAuthForceOob, "oauth-force-oob", false, "Force an out-of-band OAuth flow and do not automatically start the default web browser.")
 	cmd.Flags().BoolVar(&o.UseAmbientCredentials, "use-ambient-credentials", false, "Use credentials from ambient environment.")
@@ -93,7 +94,8 @@ type KeySignOptions struct {
 // This includes model path flags, signature output flags, and key-specific options.
 // The private-key flag is marked as required.
 func (o *KeySignOptions) AddFlags(cmd *cobra.Command) {
-	AddAllFlags(cmd, &o.ModelPathFlags, &o.SignatureOutputFlags, &o.TSAFlags)
+	o.AddSigningFlags(cmd)
+	AddAllFlags(cmd, &o.SignatureOutputFlags, &o.TSAFlags)
 
 	cmd.Flags().StringVar(&o.PrivateKeyPath, "private-key", "", "Path to the private key, as a PEM-encoded file. [required]")
 	_ = cmd.MarkFlagRequired("private-key")
@@ -137,7 +139,8 @@ type CertificateSignOptions struct {
 // AddFlags adds cert-based signing flags to the cobra command.
 // The private-key flag is marked as required.
 func (o *CertificateSignOptions) AddFlags(cmd *cobra.Command) {
-	AddAllFlags(cmd, &o.ModelPathFlags, &o.SignatureOutputFlags, &o.TSAFlags)
+	o.AddSigningFlags(cmd)
+	AddAllFlags(cmd, &o.SignatureOutputFlags, &o.TSAFlags)
 
 	cmd.Flags().StringVar(&o.PrivateKeyPath, "private-key", "", "Path to the private key, as a PEM-encoded file. [required]")
 	_ = cmd.MarkFlagRequired("private-key")
@@ -189,7 +192,8 @@ type Pkcs11SignOptions struct {
 // AddFlags adds the common PKCS#11 signing flags (key-only) to the cobra command.
 // The pkcs11-uri flag is marked as required.
 func (o *Pkcs11SignOptions) AddFlags(cmd *cobra.Command) {
-	AddAllFlags(cmd, &o.ModelPathFlags, &o.SignatureOutputFlags, &o.TSAFlags)
+	o.AddSigningFlags(cmd)
+	AddAllFlags(cmd, &o.SignatureOutputFlags, &o.TSAFlags)
 
 	cmd.Flags().StringVar(&o.URI, "pkcs11-uri", "", "PKCS#11 URI identifying the key. Format: pkcs11:token=TOKEN;object=KEY?module-name=MODULE&pin-value=PIN [required]")
 	_ = cmd.MarkFlagRequired("pkcs11-uri")
