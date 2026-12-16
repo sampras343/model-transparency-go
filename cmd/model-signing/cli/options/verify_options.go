@@ -70,6 +70,8 @@ type CertificateVerifyOptions struct {
 	CertificateChain []string
 	// LogFingerprints enables logging of SHA256 fingerprints for all certificates.
 	LogFingerprints bool
+	// SANURIs are URIs that must appear in the signing certificate's SubjectAltName.
+	SANURIs []string
 }
 
 // AddFlags adds certificate-based verification flags to the cobra command.
@@ -78,6 +80,7 @@ func (o *CertificateVerifyOptions) AddFlags(cmd *cobra.Command) {
 
 	cmd.Flags().StringSliceVar(&o.CertificateChain, "certificate-chain", nil, "File paths of certificate chain of trust (can be repeated or comma-separated)")
 	cmd.Flags().BoolVar(&o.LogFingerprints, "log-fingerprints", false, "Log SHA256 fingerprints of all certificates")
+	cmd.Flags().StringSliceVar(&o.SANURIs, "san-uri", nil, "URI that must appear in the signing certificate's SubjectAltName, pinning the signer identity (can be repeated or comma-separated)")
 }
 
 // ToStandardOptions converts CLI options to library options for Sigstore verification.
@@ -138,5 +141,6 @@ func (o *CertificateVerifyOptions) ToStandardOptions(modelPath string) cert.Cert
 		CertificateChain:    o.CertificateChain,
 		IgnoreUnsignedFiles: o.IgnoreUnsignedFlags.IgnoreUnsignedFiles,
 		LogFingerprints:     o.LogFingerprints,
+		ExpectedSANURIs:     o.SANURIs,
 	}
 }

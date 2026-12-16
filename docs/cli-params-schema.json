@@ -431,6 +431,10 @@
           "description": "log output to a file",
           "type": "string"
         },
+        "san-uri": {
+          "description": "URI that must appear in the signing certificate's SubjectAltName, pinning the signer identity (can be repeated or comma-separated). For --json, pass a single string (e.g. comma-separated URIs as for the CLI flag).",
+          "type": "string"
+        },
         "signature": {
           "description": "Location of the signature file to verify. [required]",
           "type": "string"
