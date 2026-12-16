@@ -15,6 +15,7 @@
 package options
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/spf13/cobra"
@@ -234,5 +235,51 @@ func TestSigstoreSignOptions_ToStandardOptions(t *testing.T) {
 	}
 	if std.TSAUrl != "https://tsa.example.com" {
 		t.Errorf("TSAUrl: got %q, want %q", std.TSAUrl, "https://tsa.example.com")
+	}
+}
+
+// TestAllowSymlinksDeprecatedOnSigningOnly verifies that --allow-symlinks is
+// marked deprecated in the help text of every signing command and stays
+// undeprecated on verification commands, where following symlinks is still
+// supported.
+func TestAllowSymlinksDeprecatedOnSigningOnly(t *testing.T) {
+	tests := []struct {
+		name           string
+		opts           interface{ AddFlags(*cobra.Command) }
+		wantDeprecated bool
+	}{
+		{name: "sign sigstore", opts: &SigstoreSignOptions{}, wantDeprecated: true},
+		{name: "sign key", opts: &KeySignOptions{}, wantDeprecated: true},
+		{name: "sign certificate", opts: &CertificateSignOptions{}, wantDeprecated: true},
+		{name: "sign pkcs11", opts: &Pkcs11SignOptions{}, wantDeprecated: true},
+		{name: "verify sigstore", opts: &SigstoreVerifyOptions{}, wantDeprecated: false},
+		{name: "verify key", opts: &KeyVerifyOptions{}, wantDeprecated: false},
+		{name: "verify certificate", opts: &CertificateVerifyOptions{}, wantDeprecated: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Given a command with the option group's flags registered
+			cmd := &cobra.Command{Use: "test"}
+			tt.opts.AddFlags(cmd)
+
+			// When looking up the --allow-symlinks help text
+			flag := cmd.Flags().Lookup("allow-symlinks")
+			if flag == nil {
+				t.Fatal("expected --allow-symlinks to be registered")
+			}
+
+			// Then it is marked deprecated only on signing commands
+			gotDeprecated := strings.Contains(flag.Usage, "[DEPRECATED]")
+			if gotDeprecated != tt.wantDeprecated {
+				t.Errorf("--allow-symlinks deprecated = %v, want %v (usage: %q)",
+					gotDeprecated, tt.wantDeprecated, flag.Usage)
+			}
+
+			// And the flag keeps working regardless of the wording
+			if flag.DefValue != "false" {
+				t.Errorf("expected --allow-symlinks to default to false, got %q", flag.DefValue)
+			}
+		})
 	}
 }
