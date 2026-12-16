@@ -15,8 +15,11 @@
 package signing
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/sigstore/model-signing/pkg/logging"
@@ -92,5 +95,87 @@ func TestPreparePayload_ExcludesSignaturePath(t *testing.T) {
 		if rd.Identifier == "model.sig" {
 			t.Error("signature file should be excluded from manifest")
 		}
+	}
+}
+
+// capturingWarnLogger records warnings emitted through a logging.Logger.
+type capturingWarnLogger struct {
+	mu       sync.Mutex
+	warnings []string
+}
+
+func (l *capturingWarnLogger) Debug(string, ...interface{})                     {}
+func (l *capturingWarnLogger) Debugln(string)                                   {}
+func (l *capturingWarnLogger) Info(string, ...interface{})                      {}
+func (l *capturingWarnLogger) Infoln(string)                                    {}
+func (l *capturingWarnLogger) Error(string, ...interface{})                     {}
+func (l *capturingWarnLogger) Errorln(string)                                   {}
+func (l *capturingWarnLogger) GetLevel() logging.LogLevel                       { return logging.LevelDebug }
+func (l *capturingWarnLogger) Silent() bool                                     { return false }
+func (l *capturingWarnLogger) WithField(string, interface{}) logging.Logger     { return l }
+func (l *capturingWarnLogger) WithFields(map[string]interface{}) logging.Logger { return l }
+
+func (l *capturingWarnLogger) Warn(format string, args ...interface{}) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.warnings = append(l.warnings, fmt.Sprintf(format, args...))
+}
+
+func (l *capturingWarnLogger) Warnln(msg string) {
+	l.Warn("%s", msg)
+}
+
+// Warnings returns the warnings captured so far.
+func (l *capturingWarnLogger) Warnings() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]string{}, l.warnings...)
+}
+
+// TestPreparePayloadWarnsDeprecatedAllowSymlinks verifies that preparing a
+// signing payload with allow_symlinks enabled emits a deprecation warning
+// naming the future removal.
+func TestPreparePayloadWarnsDeprecatedAllowSymlinks(t *testing.T) {
+	// Given a model containing a symlink allowed during signing
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "real.txt"), []byte("data"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(dir, "real.txt"), filepath.Join(dir, "link.txt")); err != nil {
+		t.Skip("symlinks not supported on this platform")
+	}
+
+	// When preparing the signing payload with symlinks allowed
+	logger := &capturingWarnLogger{}
+	_, _, err := PreparePayload(dir, filepath.Join(dir, "model.sig"), modelartifact.Options{AllowSymlinks: true}, logger)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	// Then a deprecation warning was emitted
+	found := false
+	for _, w := range logger.Warnings() {
+		if strings.Contains(w, "allow_symlinks") && strings.Contains(w, "deprecated") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("expected an allow_symlinks deprecation warning, got %v", logger.Warnings())
+	}
+}
+
+// TestPreparePayloadNoWarningWithoutAllowSymlinks verifies that no
+// deprecation warning is emitted when symlinks are not allowed.
+func TestPreparePayloadNoWarningWithoutAllowSymlinks(t *testing.T) {
+	dir := createTestModel(t)
+
+	logger := &capturingWarnLogger{}
+	_, _, err := PreparePayload(dir, filepath.Join(dir, "model.sig"), modelartifact.Options{}, logger)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if warnings := logger.Warnings(); len(warnings) != 0 {
+		t.Errorf("expected no warnings, got %v", warnings)
 	}
 }

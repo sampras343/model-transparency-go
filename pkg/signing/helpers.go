@@ -86,6 +86,16 @@ func PreparePayload(modelPath, signaturePath string, opts modelartifact.Options,
 	}
 	logger.Debug("  Hashed %d files", len(m.ResourceDescriptors()))
 
+	// Signing with symlinks allowed is deprecated and will be removed in a
+	// future release. The check mirrors the manifest's recorded serialization
+	// parameters, so it fires on every signing flow (CLI and library) and
+	// never during verification, which replays the same parameters.
+	if params := m.SerializationParameters(); params != nil {
+		if allowSymlinks, ok := params["allow_symlinks"].(bool); ok && allowSymlinks {
+			logger.Warnln("Signing with allow_symlinks is deprecated and will be removed in a future release.")
+		}
+	}
+
 	// Step 2: Marshal payload
 	logger.Debugln("\nStep 2: Creating signing payload...")
 	payload, err := modelartifact.MarshalPayload(m)
