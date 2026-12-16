@@ -16,12 +16,7 @@
 package certificate
 
 import (
-	"bytes"
 	"context"
-	"crypto"
-	"crypto/ecdsa"
-	"crypto/ed25519"
-	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/pem"
@@ -37,7 +32,6 @@ import (
 	"github.com/sigstore/model-signing/pkg/verify"
 	"github.com/sigstore/sigstore-go/pkg/bundle"
 	sigstoreverify "github.com/sigstore/sigstore-go/pkg/verify"
-	sigstoresig "github.com/sigstore/sigstore/pkg/signature"
 )
 
 // Ensure CertificateVerifier implements verify.ModelVerifier at compile time.
@@ -280,128 +274,7 @@ func (cv *CertificateVerifier) verifySignature(bndl *bundle.Bundle, signingCert 
 
 	// Fall back to direct DSSE verification.
 	cv.logger.Debugln("  Falling back to direct DSSE verification (certificate bundle)...")
-	return verifyDSSEDirect(bndl, signingCert.PublicKey)
-}
-
-// verifyDSSEDirect verifies the DSSE envelope signature directly using a
-// public key.
-//
-// It tries current PAE format first with the curve-specific hash, then falls
-// back to paeCompat with hardcoded SHA256 for v0.2 signatures.
-func verifyDSSEDirect(bndl *bundle.Bundle, pubKey crypto.PublicKey) error {
-	dsseEnvelope := bndl.GetDsseEnvelope()
-	if dsseEnvelope == nil {
-		return fmt.Errorf("bundle does not contain a DSSE envelope")
-	}
-
-	if len(dsseEnvelope.Signatures) == 0 {
-		return fmt.Errorf("DSSE envelope contains no signatures")
-	}
-
-	sigBytes := dsseEnvelope.Signatures[0].Sig
-
-	// Try current PAE format with curve-specific hash
-	paeBytes := dssePAE(dsseEnvelope.PayloadType, dsseEnvelope.Payload)
-	sigVerifier, err := verify.CreateSignatureVerifier(pubKey)
-	if err != nil {
-		return fmt.Errorf("failed to create signature verifier: %w", err)
-	}
-
-	err = sigVerifier.VerifySignature(bytes.NewReader(sigBytes), bytes.NewReader(paeBytes))
-	if err == nil {
-		return nil
-	}
-
-	// Compatibility with v0.2 signatures (matching Python's pae_compat).
-	// v0.2 had two bugs:
-	// 1. Used "DSSEV1" (capital V) instead of "DSSEv1"
-	// 2. Mixed Python bytes repr with str in f-string interpolation
-	// Also, v0.2 hardcoded SHA256 for all curves
-	compatPAE := dssePAECompat(dsseEnvelope.PayloadType, dsseEnvelope.Payload)
-	compatVerifier, compatErr := createCompatSignatureVerifier(pubKey)
-	if compatErr != nil {
-		return err // Return original error if we can't create compat verifier
-	}
-
-	compatVerifyErr := compatVerifier.VerifySignature(bytes.NewReader(sigBytes), bytes.NewReader(compatPAE))
-	if compatVerifyErr == nil {
-		return nil
-	}
-
-	// Both attempts failed, return the original error
-	return err
-}
-
-// dssePAE computes the Pre-Authenticated Encoding per DSSE v1.0 spec.
-// Format: "DSSEv1" SP LEN(payloadType) SP payloadType SP LEN(payload) SP payload
-//
-// See https://github.com/secure-systems-lab/dsse/blob/v1.0.0/protocol.md
-func dssePAE(payloadType string, payload []byte) []byte {
-	prefix := fmt.Sprintf("DSSEv1 %d %s %d ",
-		len(payloadType), payloadType, len(payload))
-	return append([]byte(prefix), payload...)
-}
-
-// dssePAECompat computes the v0.2 buggy PAE encoding.
-// Python v0.2 had: f"DSSEV1 {len(pt)} {pt} {len(payload)} {payload}"
-// where payload (bytes) was interpolated into an f-string, producing
-// its Python repr (b'...'). Also used capital V in "DSSEV1".
-//
-// Python bytes repr escapes: \n → \\n, \t → \\t, \r → \\r, \\ → \\\\
-// and uses b'...' wrapping (single quotes for JSON payloads with no single quotes).
-func dssePAECompat(payloadType string, payload []byte) []byte {
-	// Replicate Python's bytes repr: b'<escaped_content>'
-	payloadRepr := pythonBytesRepr(payload)
-	paeStr := fmt.Sprintf("DSSEV1 %d %s %d %s",
-		len(payloadType), payloadType, len(payload), payloadRepr)
-	return []byte(paeStr)
-}
-
-// pythonBytesRepr replicates Python 3's repr() for bytes objects.
-// For ASCII-safe JSON payloads, this escapes control characters and wraps
-// in b'...' notation, matching what Python's f-string interpolation produces
-// when a bytes object is embedded in a format string.
-func pythonBytesRepr(data []byte) string {
-	var buf bytes.Buffer
-	buf.WriteString("b'")
-	for _, b := range data {
-		switch b {
-		case '\\':
-			buf.WriteString(`\\`)
-		case '\'':
-			buf.WriteString(`\'`)
-		case '\t':
-			buf.WriteString(`\t`)
-		case '\n':
-			buf.WriteString(`\n`)
-		case '\r':
-			buf.WriteString(`\r`)
-		default:
-			if b < 0x20 || b > 0x7e {
-				fmt.Fprintf(&buf, `\x%02x`, b)
-			} else {
-				buf.WriteByte(b)
-			}
-		}
-	}
-	buf.WriteByte('\'')
-	return buf.String()
-}
-
-// createCompatSignatureVerifier creates a verifier with hardcoded SHA256 hash
-// for v0.2 compatibility. Python v0.2 used SHA256 for all ECDSA curves
-// instead of the curve-specific hash.
-func createCompatSignatureVerifier(pubKey crypto.PublicKey) (sigstoresig.Verifier, error) {
-	switch k := pubKey.(type) {
-	case *ecdsa.PublicKey:
-		return sigstoresig.LoadECDSAVerifier(k, crypto.SHA256)
-	case *rsa.PublicKey:
-		return sigstoresig.LoadRSAPKCS1v15Verifier(k, crypto.SHA256)
-	case ed25519.PublicKey:
-		return sigstoresig.LoadED25519Verifier(k)
-	default:
-		return nil, fmt.Errorf("unsupported public key type: %T", pubKey)
-	}
+	return verify.DSSEWithV02Compat(bndl, signingCert.PublicKey)
 }
 
 // buildCertificatePools creates the root and intermediate certificate pools

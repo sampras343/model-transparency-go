@@ -153,10 +153,18 @@ func (kv *KeyVerifier) Verify(_ context.Context) (verify.Result, error) {
 
 	_, err = verifier.Verify(bndl, policy)
 	if err != nil {
-		return verify.Result{
-			Verified: false,
-			Message:  fmt.Sprintf("Signature verification failed: %v", err),
-		}, fmt.Errorf("signature verification failed: %w", err)
+		// Retry with the v0.2 compatibility encoding only: signatures
+		// produced by model-signing v0.2.0 used a buggy PAE and a hardcoded
+		// SHA256. Retrying the standard encoding here would re-admit
+		// bundles that the verifier above rejected for other reasons.
+		if compatErr := verify.DSSEV02Compat(bndl, publicKey); compatErr == nil {
+			kv.logger.Debugln("  Signature verified via the v0.2 compatibility encoding")
+		} else {
+			return verify.Result{
+				Verified: false,
+				Message:  fmt.Sprintf("Signature verification failed: %v", err),
+			}, fmt.Errorf("signature verification failed: %w", err)
+		}
 	}
 
 	// Step 4: Extract verified payload and compare with model
