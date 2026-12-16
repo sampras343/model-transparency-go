@@ -756,3 +756,60 @@ func TestCanonicalizeSymlinkToFileSyncRoundTrip(t *testing.T) {
 		t.Errorf("expected round-trip manifests to match, got: %v", err)
 	}
 }
+
+// TestCanonicalizeBrokenSymlinkRejected verifies that a symlink pointing to
+// a missing target is rejected during serialization when allow_symlinks is
+// enabled, instead of being silently left out of the manifest.
+func TestCanonicalizeBrokenSymlinkRejected(t *testing.T) {
+	// Given a model containing a regular file and a dangling symlink
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "real.txt"), []byte("data"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(dir, "missing.txt"), filepath.Join(dir, "dangling.txt")); err != nil {
+		t.Skip("symlinks not supported on this platform")
+	}
+
+	// When canonicalizing with symlinks allowed
+	_, err := Canonicalize(dir, Options{AllowSymlinks: true})
+
+	// Then serialization fails with a clear error instead of skipping the link
+	if err == nil {
+		t.Fatal("expected error for broken symlink with allow_symlinks=true")
+	}
+	if !strings.Contains(err.Error(), "broken symbolic link") {
+		t.Errorf("expected error to explain the broken-symlink rejection, got: %v", err)
+	}
+}
+
+// TestCanonicalizeSymlinkCycleSkipped verifies that a symlink cycle keeps
+// the warn-and-skip behavior when allow_symlinks is enabled: signing
+// succeeds and the manifest covers the regular files only.
+func TestCanonicalizeSymlinkCycleSkipped(t *testing.T) {
+	// Given a model with a regular file and two symlinks forming a cycle
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "real.txt"), []byte("data"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("b.txt", filepath.Join(dir, "a.txt")); err != nil {
+		t.Skip("symlinks not supported on this platform")
+	}
+	if err := os.Symlink("a.txt", filepath.Join(dir, "b.txt")); err != nil {
+		t.Fatal(err)
+	}
+
+	// When canonicalizing with symlinks allowed
+	m, err := Canonicalize(dir, Options{AllowSymlinks: true})
+	if err != nil {
+		t.Fatalf("expected symlink cycle to be skipped without error, got: %v", err)
+	}
+
+	// Then the manifest covers only the regular file, not the cycle links
+	descs := m.ResourceDescriptors()
+	if len(descs) != 1 {
+		t.Fatalf("expected 1 descriptor (the regular file only), got %d", len(descs))
+	}
+	if descs[0].Identifier != "real.txt" {
+		t.Errorf("expected descriptor for real.txt, got %q", descs[0].Identifier)
+	}
+}
