@@ -33,14 +33,19 @@ type ManifestDiff struct {
 }
 
 // HashMismatch represents a single file with differing digests between manifests.
+//
+// When both digests use the same algorithm, ExpectedHash and ActualHash hold
+// the digest hex values. When the algorithms differ, they hold the
+// "algorithm:hex" form returned by digests.Digest.String so the algorithms
+// can be distinguished.
 type HashMismatch struct {
 	// Identifier is the file path or name.
 	Identifier string
 
-	// ExpectedHash is the digest hex from the expected manifest (signature).
+	// ExpectedHash is the digest from the expected manifest (signature).
 	ExpectedHash string
 
-	// ActualHash is the digest hex from the actual manifest (computed).
+	// ActualHash is the digest from the actual manifest (computed).
 	ActualHash string
 }
 
@@ -67,50 +72,47 @@ func ComputeDiff(actual, expected *Manifest) *ManifestDiff {
 		Mismatches:   []HashMismatch{},
 	}
 
-	// Build maps of identifier -> digest hex
-	actualHashes := make(map[string]string)
-	for _, rd := range actual.ResourceDescriptors() {
-		actualHashes[rd.Identifier] = rd.Digest.Hex()
-	}
-
-	expectedHashes := make(map[string]string)
-	for _, rd := range expected.ResourceDescriptors() {
-		expectedHashes[rd.Identifier] = rd.Digest.Hex()
-	}
-
 	// Find extra files in actual (not in expected)
-	for id := range actualHashes {
-		if _, exists := expectedHashes[id]; !exists {
+	for id := range actual.items {
+		if _, exists := expected.items[id]; !exists {
 			diff.ExtraFiles = append(diff.ExtraFiles, id)
 		}
 	}
 	sort.Strings(diff.ExtraFiles)
 
 	// Find missing files in actual (in expected but not in actual)
-	for id := range expectedHashes {
-		if _, exists := actualHashes[id]; !exists {
+	for id := range expected.items {
+		if _, exists := actual.items[id]; !exists {
 			diff.MissingFiles = append(diff.MissingFiles, id)
 		}
 	}
 	sort.Strings(diff.MissingFiles)
 
-	// Find hash mismatches (files in both but with different digests)
+	// Find digest mismatches (files in both but with a different algorithm
+	// or value)
 	var commonFiles []string
-	for id := range actualHashes {
-		if _, exists := expectedHashes[id]; exists {
+	for id := range actual.items {
+		if _, exists := expected.items[id]; exists {
 			commonFiles = append(commonFiles, id)
 		}
 	}
 	sort.Strings(commonFiles)
 
 	for _, id := range commonFiles {
-		if actualHashes[id] != expectedHashes[id] {
-			diff.Mismatches = append(diff.Mismatches, HashMismatch{
-				Identifier:   id,
-				ExpectedHash: expectedHashes[id],
-				ActualHash:   actualHashes[id],
-			})
+		actualDigest, expectedDigest := actual.items[id], expected.items[id]
+		if actualDigest.Equal(expectedDigest) {
+			continue
 		}
+		mismatch := HashMismatch{
+			Identifier:   id,
+			ExpectedHash: expectedDigest.Hex(),
+			ActualHash:   actualDigest.Hex(),
+		}
+		if actualDigest.Algorithm() != expectedDigest.Algorithm() {
+			mismatch.ExpectedHash = expectedDigest.String()
+			mismatch.ActualHash = actualDigest.String()
+		}
+		diff.Mismatches = append(diff.Mismatches, mismatch)
 	}
 
 	return diff

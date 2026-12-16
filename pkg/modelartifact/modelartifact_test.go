@@ -15,12 +15,16 @@
 package modelartifact
 
 import (
+	"crypto/fips140"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	hashengines "github.com/sigstore/model-signing/pkg/hashing/engines"
 )
 
 // createTestModel creates a temporary model directory with test files.
@@ -283,6 +287,78 @@ func TestCanonicalizeAllFilesIgnored(t *testing.T) {
 	}
 	if !errors.Is(err, ErrEmptyModel) {
 		t.Errorf("expected ErrEmptyModel, got: %v", err)
+	}
+}
+
+// createTestOCIManifest writes an OCI image manifest whose config and
+// "model.bin" and "blob.bin" layers use the given digests.
+func createTestOCIManifest(t *testing.T, configDigest, modelDigest, blobDigest string) string {
+	t.Helper()
+	data := fmt.Sprintf(`{
+		"schemaVersion": 2,
+		"config": {"digest": %q},
+		"layers": [
+			{"digest": %q, "annotations": {"org.opencontainers.image.title": "model.bin"}},
+			{"digest": %q, "annotations": {"org.opencontainers.image.title": "blob.bin"}}
+		]
+	}`, configDigest, modelDigest, blobDigest)
+	path := filepath.Join(t.TempDir(), "model.json")
+	if err := os.WriteFile(path, []byte(data), 0644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestCanonicalizeOCIHashAlgorithm(t *testing.T) {
+	sha256Digest := "sha256:" + strings.Repeat("ab", 32)
+	modelPath := createTestOCIManifest(t, sha256Digest, sha256Digest, sha256Digest)
+
+	for _, algorithm := range []string{"", "sha256", "blake2b"} {
+		t.Run("hash algorithm "+algorithm, func(t *testing.T) {
+			m, err := Canonicalize(modelPath, Options{HashAlgorithm: algorithm})
+			if algorithm == "blake2b" && fips140.Enabled() {
+				if !errors.Is(err, hashengines.ErrDisabledInFIPSMode) || m != nil {
+					t.Fatalf("Canonicalize() = (%v, %v), want BLAKE2b disabled in FIPS mode", m, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Canonicalize() error = %v", err)
+			}
+			if got := len(m.ResourceDescriptors()); got != 3 {
+				t.Fatalf("got %d descriptors, want 3", got)
+			}
+		})
+	}
+}
+
+func TestCanonicalizeOCIBlake2bDescriptors(t *testing.T) {
+	sha256Digest := "sha256:" + strings.Repeat("ab", 32)
+	blake2Digest := "blake2b256:" + strings.Repeat("ab", 32)
+	tests := []struct {
+		name                                  string
+		configDigest, modelDigest, blobDigest string
+		ignorePaths                           []string
+	}{
+		{name: "config", configDigest: blake2Digest, modelDigest: sha256Digest, blobDigest: sha256Digest},
+		{name: "layer", configDigest: sha256Digest, modelDigest: sha256Digest, blobDigest: blake2Digest},
+		{name: "ignored config", configDigest: blake2Digest, modelDigest: sha256Digest, blobDigest: sha256Digest, ignorePaths: []string{"config.json"}},
+		{name: "ignored layer", configDigest: sha256Digest, modelDigest: sha256Digest, blobDigest: blake2Digest, ignorePaths: []string{"blob.bin"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			modelPath := createTestOCIManifest(t, tt.configDigest, tt.modelDigest, tt.blobDigest)
+			m, err := Canonicalize(modelPath, Options{IgnorePaths: tt.ignorePaths})
+			if fips140.Enabled() {
+				if !errors.Is(err, hashengines.ErrDisabledInFIPSMode) || m != nil {
+					t.Fatalf("Canonicalize() = (%v, %v), want BLAKE2b disabled in FIPS mode", m, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Canonicalize() error = %v", err)
+			}
+		})
 	}
 }
 

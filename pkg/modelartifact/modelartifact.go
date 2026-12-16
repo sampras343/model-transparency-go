@@ -15,11 +15,13 @@
 package modelartifact
 
 import (
+	"crypto/fips140"
 	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/sigstore/model-signing/pkg/config"
+	hashengines "github.com/sigstore/model-signing/pkg/hashing/engines"
 	"github.com/sigstore/model-signing/pkg/logging"
 	"github.com/sigstore/model-signing/pkg/manifest"
 	"github.com/sigstore/model-signing/pkg/oci"
@@ -152,6 +154,13 @@ func canonicalizeDirectory(modelPath string, opts Options) (*manifest.Manifest, 
 func canonicalizeOCI(modelPath string, opts Options) (*manifest.Manifest, error) {
 	if opts.Logger != nil {
 		opts.Logger.Debug("  Detected OCI manifest: %s", modelPath)
+	}
+
+	// OCI manifests reuse their descriptor digests instead of hashing with
+	// opts.HashAlgorithm, so reject a BLAKE2b selection (for example a
+	// verified bundle's hash_type) here rather than relying on the registry.
+	if opts.HashAlgorithm == "blake2b" && fips140.Enabled() {
+		return nil, fmt.Errorf("unsupported hash algorithm: %s is %w", opts.HashAlgorithm, hashengines.ErrDisabledInFIPSMode)
 	}
 
 	ociManifest, err := oci.LoadManifest(modelPath)

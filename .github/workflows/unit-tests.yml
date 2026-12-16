@@ -42,6 +42,11 @@ jobs:
           files: ./coverage.out
           fail_ci_if_error: false
 
+      - name: Run tests with native Go FIPS 140-3 mode enabled
+        env:
+          GODEBUG: fips140=on
+        run: go test -count=1 -timeout 300s ./...
+
   test-pkcs11:
     name: PKCS#11 unit tests
     runs-on: ubuntu-latest
