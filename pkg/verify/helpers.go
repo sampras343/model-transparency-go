@@ -15,6 +15,11 @@
 package verify
 
 import (
+	"bytes"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
@@ -27,10 +32,12 @@ import (
 	"time"
 
 	"github.com/digitorus/timestamp"
+	"github.com/secure-systems-lab/go-securesystemslib/dsse"
 	"github.com/sigstore/model-signing/pkg/logging"
 	"github.com/sigstore/model-signing/pkg/manifest"
 	"github.com/sigstore/model-signing/pkg/modelartifact"
 	"github.com/sigstore/sigstore-go/pkg/bundle"
+	sigstoresig "github.com/sigstore/sigstore/pkg/signature"
 )
 
 // LoadBundle reads a sigstore bundle from a JSON file on disk.
@@ -358,4 +365,150 @@ func normalizeLegacyDotResource(expected *manifest.Manifest, modelPath string) *
 	basename := filepath.Base(modelPath)
 	item := manifest.NewFileManifestItem(basename, descs[0].Digest)
 	return manifest.NewManifest(expected.ModelName(), []manifest.ManifestItem{item}, expected.GetSerializationType())
+}
+
+// dsseEnvelopeParts returns the payload type, payload and first signature of
+// the bundle's DSSE envelope.
+func dsseEnvelopeParts(bndl *bundle.Bundle) (payloadType string, payload, sig []byte, err error) {
+	dsseEnvelope := bndl.GetDsseEnvelope()
+	if dsseEnvelope == nil {
+		return "", nil, nil, fmt.Errorf("bundle does not contain a DSSE envelope")
+	}
+
+	if len(dsseEnvelope.Signatures) == 0 {
+		return "", nil, nil, fmt.Errorf("DSSE envelope contains no signatures")
+	}
+
+	return dsseEnvelope.PayloadType, dsseEnvelope.Payload, dsseEnvelope.Signatures[0].Sig, nil
+}
+
+// DSSEV02Compat verifies a bundle's DSSE envelope signature against
+// the given public key using only the v0.2 compatibility encoding.
+//
+// This is the fallback for signatures produced by model-signing v0.2.0 and
+// deliberately does not retry the current encoding: a caller reaches it only
+// after standard verification has already failed, and re-accepting the
+// standard encoding here would admit bundles that the standard verifier
+// rejected for other reasons.
+func DSSEV02Compat(bndl *bundle.Bundle, pubKey crypto.PublicKey) error {
+	payloadType, payload, sigBytes, err := dsseEnvelopeParts(bndl)
+	if err != nil {
+		return err
+	}
+
+	// v0.2 had two encoding bugs:
+	// 1. Used "DSSEV1" (capital V) instead of "DSSEv1"
+	// 2. Interpolated the payload bytes through a bytes repr
+	// It also hardcoded SHA256 for all curves.
+	compatPAE := dssePAECompat(payloadType, payload)
+	compatVerifier, err := createCompatSignatureVerifier(pubKey)
+	if err != nil {
+		return fmt.Errorf("failed to create v0.2 compatibility verifier: %w", err)
+	}
+
+	return compatVerifier.VerifySignature(bytes.NewReader(sigBytes), bytes.NewReader(compatPAE))
+}
+
+// DSSEWithV02Compat verifies a bundle's DSSE envelope signature
+// directly against the given public key, falling back to the v0.2
+// compatibility encoding when the current encoding fails.
+//
+// The current PAE format with the curve-specific hash is tried first; on
+// failure, the v0.2 encoding is tried. Use this when no other verification
+// has run; callers that already attempted standard verification should use
+// DSSEV02Compat instead.
+func DSSEWithV02Compat(bndl *bundle.Bundle, pubKey crypto.PublicKey) error {
+	payloadType, payload, sigBytes, err := dsseEnvelopeParts(bndl)
+	if err != nil {
+		return err
+	}
+
+	// Try the current PAE format with the curve-specific hash.
+	paeBytes := dsse.PAE(payloadType, payload)
+	sigVerifier, err := CreateSignatureVerifier(pubKey)
+	if err != nil {
+		return fmt.Errorf("failed to create signature verifier: %w", err)
+	}
+
+	err = sigVerifier.VerifySignature(bytes.NewReader(sigBytes), bytes.NewReader(paeBytes))
+	if err == nil {
+		return nil
+	}
+
+	if compatErr := DSSEV02Compat(bndl, pubKey); compatErr == nil {
+		return nil
+	}
+
+	// Both attempts failed, return the original error.
+	return err
+}
+
+// dssePAECompat computes the v0.2 buggy PAE encoding.
+//
+// v0.2 produced: "DSSEV1 LEN(payloadType) payloadType LEN(payload) PAYLOAD"
+// where the payload bytes were interpolated through a bytes repr
+// (b'...'), and the "V" was capitalized in "DSSEV1".
+//
+// The bytes repr escapes: \n, \t, \r, \\, \' and non-printable bytes as
+// \xNN, wrapping the content in b'...' single quotes.
+func dssePAECompat(payloadType string, payload []byte) []byte {
+	payloadRepr := pythonBytesRepr(payload)
+	paeStr := fmt.Sprintf("DSSEV1 %d %s %d %s",
+		len(payloadType), payloadType, len(payload), payloadRepr)
+	return []byte(paeStr)
+}
+
+// pythonBytesRepr replicates the bytes repr notation used by v0.2
+// signatures. For ASCII-safe JSON payloads it escapes control characters
+// and wraps the content in b'...' notation.
+func pythonBytesRepr(data []byte) string {
+	// The repr is single-quoted unless the content holds a single quote and
+	// no double quote, in which case it is double-quoted so the single quote
+	// needs no escape. DSSE payloads are JSON and so always carry a double
+	// quote, but the rule is reproduced so the encoding stays exact.
+	quote := byte('\'')
+	if bytes.IndexByte(data, '\'') >= 0 && bytes.IndexByte(data, '"') < 0 {
+		quote = '"'
+	}
+
+	var buf bytes.Buffer
+	buf.WriteByte('b')
+	buf.WriteByte(quote)
+	for _, b := range data {
+		switch {
+		case b == '\\':
+			buf.WriteString(`\\`)
+		case b == quote:
+			buf.WriteByte('\\')
+			buf.WriteByte(b)
+		case b == '\t':
+			buf.WriteString(`\t`)
+		case b == '\n':
+			buf.WriteString(`\n`)
+		case b == '\r':
+			buf.WriteString(`\r`)
+		case b < 0x20 || b > 0x7e:
+			fmt.Fprintf(&buf, `\x%02x`, b)
+		default:
+			buf.WriteByte(b)
+		}
+	}
+	buf.WriteByte(quote)
+	return buf.String()
+}
+
+// createCompatSignatureVerifier creates a verifier with a hardcoded SHA256
+// hash for v0.2 compatibility. v0.2 used SHA256 for all ECDSA curves
+// instead of the curve-specific hash.
+func createCompatSignatureVerifier(pubKey crypto.PublicKey) (sigstoresig.Verifier, error) {
+	switch k := pubKey.(type) {
+	case *ecdsa.PublicKey:
+		return sigstoresig.LoadECDSAVerifier(k, crypto.SHA256)
+	case *rsa.PublicKey:
+		return sigstoresig.LoadRSAPKCS1v15Verifier(k, crypto.SHA256)
+	case ed25519.PublicKey:
+		return sigstoresig.LoadED25519Verifier(k)
+	default:
+		return nil, fmt.Errorf("unsupported public key type: %T", pubKey)
+	}
 }

@@ -19,9 +19,11 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"math/big"
@@ -33,10 +35,12 @@ import (
 	"time"
 
 	"github.com/digitorus/timestamp"
+	"github.com/secure-systems-lab/go-securesystemslib/dsse"
 	"github.com/sigstore/model-signing/pkg/logging"
 	"github.com/sigstore/model-signing/pkg/modelartifact"
 	protobundle "github.com/sigstore/protobuf-specs/gen/pb-go/bundle/v1"
 	protocommon "github.com/sigstore/protobuf-specs/gen/pb-go/common/v1"
+	protodsse "github.com/sigstore/protobuf-specs/gen/pb-go/dsse"
 	sigbundle "github.com/sigstore/sigstore-go/pkg/bundle"
 )
 
@@ -565,5 +569,118 @@ func TestCompareModelWithBundleSymlinkReplayNoWarning(t *testing.T) {
 	// Then no deprecation warning was emitted during verification
 	if warnings := logger.Warnings(); len(warnings) != 0 {
 		t.Errorf("expected no warnings during verification replay, got %v", warnings)
+	}
+}
+
+// bundleWithDSSESignature builds a bundle whose DSSE envelope carries the
+// given payload and signature.
+func bundleWithDSSESignature(payloadType string, payload, sig []byte) *sigbundle.Bundle {
+	return &sigbundle.Bundle{Bundle: &protobundle.Bundle{
+		MediaType: "application/vnd.dev.sigstore.bundle.v0.3+json",
+		Content: &protobundle.Bundle_DsseEnvelope{
+			DsseEnvelope: &protodsse.Envelope{
+				PayloadType: payloadType,
+				Payload:     payload,
+				Signatures:  []*protodsse.Signature{{Sig: sig}},
+			},
+		},
+	}}
+}
+
+// TestDSSEV02Compat_RejectsStandardEncoding verifies that the v0.2
+// fallback does not accept a signature made with the current encoding.
+// Callers reach it only after standard verification has already failed, so
+// accepting the standard encoding there would re-admit bundles the standard
+// verifier rejected for other reasons.
+func TestDSSEV02Compat_RejectsStandardEncoding(t *testing.T) {
+	// Given a signature over the current PAE encoding
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payloadType := "application/vnd.in-toto+json"
+	payload := []byte(`{"_type":"https://in-toto.io/Statement/v1"}`)
+	pae := dsse.PAE(payloadType, payload)
+	digest := sha256.Sum256(pae)
+	sig, err := ecdsa.SignASN1(rand.Reader, key, digest[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	bndl := bundleWithDSSESignature(payloadType, payload, sig)
+
+	// When checking it through the v0.2-only fallback
+	compatErr := DSSEV02Compat(bndl, &key.PublicKey)
+
+	// Then it is rejected, while the combined helper still accepts it
+	if compatErr == nil {
+		t.Error("expected the v0.2-only fallback to reject a standard-encoded signature")
+	}
+	if err := DSSEWithV02Compat(bndl, &key.PublicKey); err != nil {
+		t.Errorf("expected the combined helper to accept a standard-encoded signature, got: %v", err)
+	}
+}
+
+// TestDSSEV02Compat_AcceptsV02Encoding verifies that a signature made
+// with the v0.2 buggy encoding is accepted by both the v0.2-only fallback
+// and the combined helper.
+func TestDSSEV02Compat_AcceptsV02Encoding(t *testing.T) {
+	// Given a signature over the v0.2 buggy PAE encoding
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payloadType := "application/vnd.in-toto+json"
+	payload := []byte(`{"_type":"https://in-toto.io/Statement/v1"}`)
+	compatPAE := dssePAECompat(payloadType, payload)
+	digest := sha256.Sum256(compatPAE)
+	sig, err := ecdsa.SignASN1(rand.Reader, key, digest[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	bndl := bundleWithDSSESignature(payloadType, payload, sig)
+
+	// When checking it through both entry points
+	// Then both accept the v0.2-encoded signature
+	if err := DSSEV02Compat(bndl, &key.PublicKey); err != nil {
+		t.Errorf("expected the v0.2 fallback to accept a v0.2-encoded signature, got: %v", err)
+	}
+	if err := DSSEWithV02Compat(bndl, &key.PublicKey); err != nil {
+		t.Errorf("expected the combined helper to accept a v0.2-encoded signature, got: %v", err)
+	}
+}
+
+// TestDSSEPAECompatMatchesReferenceVectors checks the v0.2 compatibility
+// encoder byte-for-byte against vectors produced by the Python reference
+// implementation, including the quoting rule for payloads that hold a
+// single quote but no double quote.
+func TestDSSEPAECompatMatchesReferenceVectors(t *testing.T) {
+	const payloadType = "application/vnd.in-toto+json"
+	tests := []struct {
+		name       string
+		payloadHex string
+		wantHex    string
+	}{
+		{name: "plain JSON payload", payloadHex: "7b225f74797065223a2268747470733a2f2f696e2d746f746f2e696f2f53746174656d656e742f7631222c227375626a656374223a5b5d7d", wantHex: "445353455631203238206170706c69636174696f6e2f766e642e696e2d746f746f2b6a736f6e2035362062277b225f74797065223a2268747470733a2f2f696e2d746f746f2e696f2f53746174656d656e742f7631222c227375626a656374223a5b5d7d27"},
+		{name: "apostrophe inside JSON", payloadHex: "7b226e616d65223a22697427732e62696e227d", wantHex: "445353455631203238206170706c69636174696f6e2f766e642e696e2d746f746f2b6a736f6e2031392062277b226e616d65223a2269745c27732e62696e227d27"},
+		{name: "backslash", payloadHex: "7b2270223a22615c5c62227d", wantHex: "445353455631203238206170706c69636174696f6e2f766e642e696e2d746f746f2b6a736f6e2031322062277b2270223a22615c5c5c5c62227d27"},
+		{name: "newline", payloadHex: "7b2261223a317d0a", wantHex: "445353455631203238206170706c69636174696f6e2f766e642e696e2d746f746f2b6a736f6e20382062277b2261223a317d5c6e27"},
+		{name: "non-ASCII bytes", payloadHex: "7b226e223a22636166c3a9227d", wantHex: "445353455631203238206170706c69636174696f6e2f766e642e696e2d746f746f2b6a736f6e2031332062277b226e223a226361665c7863335c786139227d27"},
+		{name: "apostrophe without double quote", payloadHex: "69742773", wantHex: "445353455631203238206170706c69636174696f6e2f766e642e696e2d746f746f2b6a736f6e20342062226974277322"},
+		{name: "tab and carriage return", payloadHex: "7b2261223a09317d0d", wantHex: "445353455631203238206170706c69636174696f6e2f766e642e696e2d746f746f2b6a736f6e20392062277b2261223a5c74317d5c7227"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			payload, err := hex.DecodeString(tt.payloadHex)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			got := hex.EncodeToString(dssePAECompat(payloadType, payload))
+
+			if got != tt.wantHex {
+				t.Errorf("v0.2 PAE encoding differs from the reference:\n got %s\nwant %s", got, tt.wantHex)
+			}
+		})
 	}
 }

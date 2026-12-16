@@ -15,13 +15,17 @@
 package key
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -498,5 +502,233 @@ func TestKeyVerifier_MissingHintWarnsAndVerifies(t *testing.T) {
 	}
 	if !result.Verified {
 		t.Errorf("expected verified result, got: %q", result.Message)
+	}
+}
+
+// v02BytesRepr replicates the bytes-repr escaping used by v0.2 signatures
+// when the payload bytes were interpolated into the PAE string.
+func v02BytesRepr(data []byte) string {
+	var buf bytes.Buffer
+	buf.WriteString("b'")
+	for _, b := range data {
+		switch b {
+		case '\\':
+			buf.WriteString(`\\`)
+		case '\'':
+			buf.WriteString(`\'`)
+		case '\t':
+			buf.WriteString(`\t`)
+		case '\n':
+			buf.WriteString(`\n`)
+		case '\r':
+			buf.WriteString(`\r`)
+		default:
+			if b < 0x20 || b > 0x7e {
+				fmt.Fprintf(&buf, `\x%02x`, b)
+			} else {
+				buf.WriteByte(b)
+			}
+		}
+	}
+	buf.WriteByte('\'')
+	return buf.String()
+}
+
+// rewriteSignatureToV02 re-signs the bundle's DSSE envelope with the v0.2
+// buggy PAE encoding and a hardcoded SHA256, simulating a signature
+// produced by model-signing v0.2.0.
+func rewriteSignatureToV02(t *testing.T, sigPath, keyPath string) {
+	t.Helper()
+
+	keyData, err := os.ReadFile(keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, _ := pem.Decode(keyData)
+	if block == nil {
+		t.Fatal("failed to decode private key PEM")
+	}
+	key, err := x509.ParseECPrivateKey(block.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	data, err := os.ReadFile(sigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var raw map[string]interface{}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		t.Fatal(err)
+	}
+	env, ok := raw["dsseEnvelope"].(map[string]interface{})
+	if !ok {
+		t.Fatal("bundle has no dsseEnvelope")
+	}
+	payloadType, ok := env["payloadType"].(string)
+	if !ok {
+		t.Fatal("envelope has no payloadType")
+	}
+	payloadB64, ok := env["payload"].(string)
+	if !ok {
+		t.Fatal("envelope has no payload")
+	}
+	payload, err := base64.StdEncoding.DecodeString(payloadB64)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// v0.2 PAE: "DSSEV1 LEN(pt) pt LEN(payload) b'...'"
+	pae := fmt.Sprintf("DSSEV1 %d %s %d %s",
+		len(payloadType), payloadType, len(payload), v02BytesRepr(payload))
+	digest := sha256.Sum256([]byte(pae))
+	sig, err := ecdsa.SignASN1(rand.Reader, key, digest[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sigs, ok := env["signatures"].([]interface{})
+	if !ok || len(sigs) == 0 {
+		t.Fatal("envelope has no signatures")
+	}
+	sigs[0].(map[string]interface{})["sig"] = base64.StdEncoding.EncodeToString(sig)
+
+	out, err := json.Marshal(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sigPath, out, 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestKeyVerifier_V02SignatureVerifies verifies that a key-signed bundle
+// using the v0.2 buggy PAE encoding verifies through the compatibility
+// fallback on the key path, while current signatures keep verifying.
+func TestKeyVerifier_V02SignatureVerifies(t *testing.T) {
+	// Given a model signed with a key and rewritten to the v0.2 encoding
+	tmpDir := t.TempDir()
+	modelPath := createKeyHintTestModel(t)
+	sigPath := filepath.Join(tmpDir, "model.sig")
+	privPath, pubPath := writeKeyPairFiles(t, tmpDir, "signing")
+	signModelWithKey(t, modelPath, sigPath, privPath)
+	rewriteSignatureToV02(t, sigPath, privPath)
+
+	// When verifying with the key verifier
+	verifier, err := NewKeyVerifier(KeyVerifierOptions{
+		ModelPath:     modelPath,
+		SignaturePath: sigPath,
+		PublicKeyPath: pubPath,
+	})
+	if err != nil {
+		t.Fatalf("failed to create verifier: %v", err)
+	}
+	result, err := verifier.Verify(context.Background())
+
+	// Then verification succeeds via the compatibility fallback
+	if err != nil {
+		t.Fatalf("expected v0.2 signature to verify, got: %v", err)
+	}
+	if !result.Verified {
+		t.Errorf("expected verified result, got: %+v", result)
+	}
+}
+
+// TestKeyVerifier_CurrentSignatureStillVerifies verifies that current
+// signatures still verify on the key path with the fallback in place.
+func TestKeyVerifier_CurrentSignatureStillVerifies(t *testing.T) {
+	// Given a model signed with a key in the current format
+	tmpDir := t.TempDir()
+	modelPath := createKeyHintTestModel(t)
+	sigPath := filepath.Join(tmpDir, "model.sig")
+	privPath, pubPath := writeKeyPairFiles(t, tmpDir, "signing")
+	signModelWithKey(t, modelPath, sigPath, privPath)
+
+	// When verifying with the key verifier
+	verifier, err := NewKeyVerifier(KeyVerifierOptions{
+		ModelPath:     modelPath,
+		SignaturePath: sigPath,
+		PublicKeyPath: pubPath,
+	})
+	if err != nil {
+		t.Fatalf("failed to create verifier: %v", err)
+	}
+	result, err := verifier.Verify(context.Background())
+
+	// Then verification succeeds through the primary path
+	if err != nil {
+		t.Fatalf("expected current signature to verify, got: %v", err)
+	}
+	if !result.Verified {
+		t.Errorf("expected verified result, got: %+v", result)
+	}
+}
+
+// tamperBundlePayload rewrites the bundle's DSSE payload, leaving the
+// signature and key hint intact, so signature verification fails while the
+// key-hint pre-check still passes.
+func tamperBundlePayload(t *testing.T, sigPath string) {
+	t.Helper()
+	data, err := os.ReadFile(sigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var raw map[string]interface{}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		t.Fatal(err)
+	}
+	env, ok := raw["dsseEnvelope"].(map[string]interface{})
+	if !ok {
+		t.Fatal("bundle has no dsseEnvelope")
+	}
+	payloadB64, ok := env["payload"].(string)
+	if !ok {
+		t.Fatal("envelope has no payload")
+	}
+	payload, err := base64.StdEncoding.DecodeString(payloadB64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env["payload"] = base64.StdEncoding.EncodeToString(append(payload, ' '))
+
+	out, err := json.Marshal(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sigPath, out, 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestKeyVerifier_TamperedCurrentSignatureStillRejected verifies that the
+// v0.2 fallback does not rescue a current signature whose content was
+// tampered with: the key hint still matches, so verification reaches the
+// fallback, which must also reject it.
+func TestKeyVerifier_TamperedCurrentSignatureStillRejected(t *testing.T) {
+	// Given a current signature whose payload was altered after signing
+	tmpDir := t.TempDir()
+	modelPath := createKeyHintTestModel(t)
+	sigPath := filepath.Join(tmpDir, "model.sig")
+	privPath, pubPath := writeKeyPairFiles(t, tmpDir, "signing")
+	signModelWithKey(t, modelPath, sigPath, privPath)
+	tamperBundlePayload(t, sigPath)
+
+	// When verifying with the matching public key
+	verifier, err := NewKeyVerifier(KeyVerifierOptions{
+		ModelPath:     modelPath,
+		SignaturePath: sigPath,
+		PublicKeyPath: pubPath,
+	})
+	if err != nil {
+		t.Fatalf("failed to create verifier: %v", err)
+	}
+	result, err := verifier.Verify(context.Background())
+
+	// Then verification still fails: the fallback must not rescue it
+	if err == nil {
+		t.Fatal("expected tampered signature to be rejected, got nil error")
+	}
+	if result.Verified {
+		t.Error("expected result to not be verified")
 	}
 }
